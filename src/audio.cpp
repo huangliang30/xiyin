@@ -158,7 +158,7 @@ struct Envelope {
     }
 };
 
-// QQ supplies a signed dB adjustment and a linear peak. No measurements
+    // The provider supplies a signed dB adjustment and a linear peak. No measurements
 // means unity, never a guessed per-song boost or a change to the UI slider.
 double trackGain(double gainDb, double peak, int mode) {
     if (mode < 1 || mode > 3 || !std::isfinite(gainDb) || !std::isfinite(peak) ||

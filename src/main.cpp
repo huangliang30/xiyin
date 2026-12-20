@@ -26,6 +26,7 @@
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <malloc.h>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -53,6 +54,7 @@
 #include "music_provider.hpp"
 #include "netease_provider.hpp"
 #include "audio.hpp"
+#include "local_music.hpp"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
 using Microsoft::WRL::ComPtr;
@@ -582,6 +584,14 @@ struct Pref {
                 if(std::isfinite(gain)&&std::isfinite(peak)&&peak>=0&&peak<=8&&std::abs(gain)<=45){t.gainDb=gain;t.peak=peak;}
             }
         }
+        size_t locals=0;std::string localSection;
+        if(in>>localSection>>locals&&localSection=="track-local-1"&&locals<=savedTracks.size()){
+            for(size_t i=0;i<locals;i++){
+                std::string id,localPath;
+                if(!(in>>std::quoted(id)>>std::quoted(localPath)))break;
+                for(auto& t:savedTracks)if(t.id==id&&t.localPath.empty()){t.localPath=std::move(localPath);break;}
+            }
+        }
     }
     void save()const{
         if(path.empty())return;std::error_code ec;std::filesystem::create_directories(path.parent_path(),ec);if(ec)return;
@@ -591,6 +601,9 @@ struct Pref {
         for(size_t i=0;i<count;i++){const auto& t=savedTracks[i];out<<std::quoted(t.id)<<' '<<std::quoted(t.title)<<' '<<std::quoted(t.artist)<<' '<<std::quoted(t.album)<<' '<<std::quoted(t.cover)<<' '<<t.duration<<' '<<std::quoted(t.media)<<'\n';}
         out<<"track-meta-1 "<<count<<'\n';
         for(size_t i=0;i<count;++i){const auto& t=savedTracks[i];out<<std::quoted(t.id)<<' '<<std::quoted(t.songId)<<' '<<std::quoted(t.albumMid)<<' '<<std::quoted(t.artistMid)<<' '<<t.gainDb<<' '<<t.peak<<'\n';}
+        size_t locals=0;for(size_t i=0;i<count;++i)if(!savedTracks[i].localPath.empty())++locals;
+        out<<"track-local-1 "<<locals<<'\n';
+        for(size_t i=0;i<count;++i){const auto& t=savedTracks[i];if(!t.localPath.empty())out<<std::quoted(t.id)<<' '<<std::quoted(t.localPath)<<'\n';}
         out.close();if(out)MoveFileExW(temp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
     }
 };
@@ -619,6 +632,10 @@ struct App {
     Clock::time_point nextPoll{},nextSave{};
     ViewState v;Pref pref;Appearance appearance;bool appearanceDirty=false;Clock::time_point appearanceSave{};
     std::vector<Track> recommendations,likes,results,queue;
+    std::vector<Track> localTracks;
+    std::future<std::vector<Track>> fLocalScan;
+    Worker localWorker;
+    bool localScanning=false,localPlayback=false;
     std::vector<int> history;
     std::shared_ptr<IMusicProvider> provider;
     // Created on first actual playback/settings use: constructing it starts Media Foundation
@@ -709,7 +726,7 @@ struct App {
                fWallpaper.valid()||fSearch.valid()||fSearchAlbums.valid()||fSearchArtists.valid()||
                fPurchasedAlbums.valid()||fArtistAlbums.valid()||fCatalog.valid()||fRadioFill.valid()||
                fMedia.valid()||fLyrics.valid()||fLogin.valid()||fAccount.valid()||fProfile.valid()||
-               fLogout.valid()||fPlaylistEdit.valid();
+               fLogout.valid()||fPlaylistEdit.valid()||fLocalScan.valid();
     }
     // True while the Covers worker pool still has image decodes/uploads in flight.
     std::unordered_map<std::string,std::vector<Track>> demoPlaylistOverrides;
@@ -747,6 +764,12 @@ struct App {
                     if(!b.w)disk->invalidate(url);
                     return b;
                 };
+                std::string_view localKey=key;
+                if(localKey.starts_with(Covers::playbackPrefix))localKey.remove_prefix(Covers::playbackPrefix.size());
+                if(localKey.starts_with("local:")){
+                    auto image=localmusic::thumbnail(wide(std::string(localKey.substr(6))),side);
+                    return image.w?Bitmap{image.w,image.h,std::move(image.rgba)}:Bitmap{};
+                }
                 if(!key.starts_with(Covers::playbackPrefix))return file(key,side);
                 const auto original=key.substr(Covers::playbackPrefix.size());
                 // Netease image CDN supports a ?param=WxH resize parameter.
@@ -761,6 +784,7 @@ struct App {
             pref.read();v.material=0;appearance.material=0;v.accentRgb=v.manualAccentRgb=appearance.color;v.followAlbumColors=appearance.followAlbumColors!=0;v.wallpaper=int(appearance.wallpaper);v.wallpaperCustomAvailable=!appearance.wallpaperPath.empty();if(!appearance.wallpaperPath.empty())chooseWallpaperImage(appearance.wallpaperPath,v.wallpaper==4);v.glassTransparency=int(appearance.transparency);v.glassRefraction=int(appearance.refraction);v.glassGloss=int(appearance.gloss);v.sidebarCollapsed=appearance.collapsed!=0;v.desktopLyrics=appearance.desktopLyrics!=0;v.desktopLyricLocked=appearance.desktopLyricLocked!=0;v.dark=true;v.glassDebug=false;v.closeToTray=appearance.closeToTray!=0;v.volume=pref.volume;v.shuffle=pref.shuffle;v.repeat=pref.repeat;
             audioVolumePending=float(v.volume);if(audio)audio->setVolume(float(v.volume));queue=pref.savedTracks;
             if(pref.index>=0&&pref.index<int(queue.size())){v.queueIndex=pref.index;restorePending=true;resumePosition=pref.position;v.duration=queue[pref.index].duration;v.position=resumePosition;v.seekingEnabled=v.duration>0;}
+            loadLocalLibrary();
             // Round 4: account/recommend/likes/playlists are UI data. They are
             // requested by startUiData() the first time the main window is
             // actually shown, so a background-only start makes no requests.
@@ -799,6 +823,16 @@ struct App {
         const auto& t=queue[v.queueIndex];
         if(t.id.empty()||lyricsFor==t.id)return;
         lyricsFor=t.id;
+        if(!t.localPath.empty()){
+            // Local files: only a same-name .lrc sidecar is used; no online lyric request.
+            std::string lrc;
+            if(localmusic::readSidecarLyric(t.localPath,lrc)){
+                v.lyrics=parseLrc(lrc);
+                setPlainLyrics(v,v.lyrics.empty()?std::string(lrc):std::string{});
+                v.lyricsState=v.lyrics.empty()?2:0;
+            }else{v.lyrics.clear();setPlainLyrics(v,{});v.lyricsState=2;}
+            fontsChanged=true;return;
+        }
         auto cached=lyricCache.find(t.id);
         if(cached!=lyricCache.end()){
             v.lyrics=parseLrc(cached->second);
@@ -818,6 +852,29 @@ struct App {
         v.playbackTexture=[this](const std::string& k,float physicalSize){return covers.playback(k,physicalSize);};
     }
     void unbindTextures(){v.texture={};v.playbackTexture={};}
+    std::filesystem::path localLibraryFile() const{
+        auto p=prefPath();
+        return p.empty()?std::filesystem::path{}:p.parent_path()/L"local-library-v1.txt";
+    }
+    void loadLocalLibrary(){
+        auto file=localLibraryFile();if(file.empty())return;
+        localTracks.clear();localmusic::loadIndex(file.wstring(),localTracks);viewDirty=true;
+    }
+    void saveLocalLibrary(){
+        auto file=localLibraryFile();if(file.empty())return;
+        localmusic::saveIndex(file.wstring(),localTracks);
+    }
+    void importLocalFiles(bool folder){
+        if(demo||fLocalScan.valid())return;
+        std::vector<std::wstring> files;std::wstring root;
+        if(folder){root=localmusic::pickFolder(mainWindow);if(root.empty())return;}
+        else{files=localmusic::pickAudioFiles(mainWindow);if(files.empty())return;}
+        v.localScanning=true;v.localNotice="正在扫描本地音乐…";viewDirty=true;
+        fLocalScan=localWorker.post([folder,files=std::move(files),root=std::move(root)]{
+            return folder?localmusic::scanFolder(root):localmusic::scanFiles(std::move(files));
+        });
+        diag::log("local_scan_start",folder?1:0);
+    }
     void chooseWallpaperImage(std::filesystem::path path,bool activate=true){
         if(path.empty())return;
         const auto wallpaperTicket=++wallpaperRequest;
@@ -1013,7 +1070,7 @@ struct App {
         radioRetryAfter={};radioStock.clear();fRadioFill={};
     }
     bool canAutoFillRadio() const {
-        return v.signedIn&&!accountChanging&&!radioAutoSuppressed&&
+        return !localPlayback&&v.signedIn&&!accountChanging&&!radioAutoSuppressed&&
                !queue.empty()&&v.queueIndex>=0&&v.queueIndex<int(queue.size());
     }
     bool queueLowOnTracks() const {
@@ -1097,6 +1154,7 @@ struct App {
     void fetchComments(bool more=false){
         if(!commentsOpen||uiBackground||v.queueIndex<0||v.queueIndex>=int(queue.size()))return;
         const auto t=queue[v.queueIndex];if(t.id.empty())return;
+        if(!t.localPath.empty())return; // local files have no online comment thread
         if(more&&(commentCursor.empty()||fComments.valid()||commentMid!=t.id))return;
         if(!more){
             commentMid=t.id;commentCursor.clear();hotComments.clear();latestComments.clear();
@@ -1115,10 +1173,10 @@ struct App {
         auto p=provider;
         fComments=commentWorker.post([p,t,cursor=more?commentCursor:std::string{}]{return std::pair{t.id,p->comments(t,cursor)};},true);
     }
-    ViewTrack show(const Track& t){return {t.id,t.title,t.artist,t.album,t.cover,double(t.duration),likedIds.contains(t.id),t.albumMid,t.artistMid};}
+    ViewTrack show(const Track& t){return {t.id,t.title,t.artist,t.album,t.cover,double(t.duration),likedIds.contains(t.id),t.albumMid,t.artistMid,!t.localPath.empty()};}
     void sync(){ if(!viewDirty)return;viewDirty=false;fontsChanged=true;likedIds.clear();for(const auto& t:likes)likedIds.insert(t.id);
         const auto fill=[&](const auto& from,auto& dest){dest.clear();dest.reserve(from.size());for(const auto& t:from)dest.push_back(show(t));};
-        fill(recommendations,v.recommendations);fill(likes,v.liked);fill(results,v.results);fill(queue,v.queue);fill(playlistTracks,v.playlistTracks);
+        fill(recommendations,v.recommendations);fill(likes,v.liked);fill(results,v.results);fill(queue,v.queue);fill(playlistTracks,v.playlistTracks);fill(localTracks,v.localTracks);
         v.current=(v.queueIndex>=0&&v.queueIndex<int(queue.size()))?show(queue[v.queueIndex]):ViewTrack{};
     }
     void manageCache(bool clear=false,bool configure=false){
@@ -1243,6 +1301,21 @@ struct App {
         }
         commentCursor=latestComments.size()>=300?std::string{}:p.next;v.commentsState=LoadState::Ready;v.commentsLoadingMore=false;syncComments();
     }
+    // Same MSVC C1001 workaround as acceptCommentPage: keep this merge out of update().
+    __declspec(noinline) void acceptLocalScan(const std::vector<Track>& list){
+        localScanning=false;v.localScanning=false;
+        size_t added=0;
+        for(const auto& t:list){
+            if(localTracks.size()>=localmusic::MaxTracks)break;
+            if(std::none_of(localTracks.begin(),localTracks.end(),[&](const Track& x){return x.localPath==t.localPath;})){
+                localTracks.push_back(t);++added;
+            }
+        }
+        v.localNotice=list.empty()?"没有找到可导入的音频文件":
+            added?("已添加 "+std::to_string(added)+" 首本地歌曲"):"所选歌曲已在本地音乐中";
+        if(added){saveLocalLibrary();viewDirty=true;fontsChanged=true;}
+        diag::log("local_scan_done",added,localTracks.size());
+    }
     void update(bool hidden=false) {
         covers.tick(hidden);if(appearanceDirty&&Clock::now()>=appearanceSave)saveAppearance();
         if(!v.libraryNotice.empty()&&Clock::now()>=libraryNoticeUntil)v.libraryNotice.clear();
@@ -1262,6 +1335,10 @@ struct App {
             v.cacheBusy=false;v.cacheAvailable=use.available;v.cacheBytes=use.bytes;v.cacheEntries=use.entries;
             if(cacheWasClear)v.cacheNotice=!use.available?"未能访问缓存目录":use.entries?"有图片正在使用，稍后再清理":"图片缓存已清除";
         },[&]{v.cacheBusy=false;v.cacheNotice="暂时无法整理缓存";});
+        receive(fLocalScan,[&](const std::vector<Track>& list){acceptLocalScan(list);},[&]{
+            localScanning=false;v.localScanning=false;v.localNotice="本地音乐扫描失败";viewDirty=true;
+            diag::log("local_scan_fail");
+        });
         receive(fRecs,[&](auto x){diag::log("recommend_ok",x.size());recommendations=std::move(x);viewDirty=true;},[&]{diag::log("recommend_fail");fail("推荐加载失败，可稍后重试。");});
         receive(fLikes,[&](auto x){if(v.signedIn&&!accountChanging){diag::log("liked_ok",x.size());likes=std::move(x);}viewDirty=true;},[&]{if(v.signedIn){diag::log("liked_fail");fail("暂时无法读取账号收藏。");}});
         receive(fAccount,[&](auto x){if(!accountChanging)useAccount(std::move(x));},[]{});
@@ -1438,13 +1515,22 @@ struct App {
         if(idx<0||idx>=int(queue.size()))return;
         nextQueued=false;radioWaiting=false;radioAutoSuppressed=false;
         if(v.queueIndex>=0&&v.queueIndex!=idx)history.push_back(v.queueIndex);
-        viewDirty=true;v.queueIndex=idx;auto t=queue[idx];v.duration=t.duration;v.position=restore?resumePosition:0;
+        viewDirty=true;v.queueIndex=idx;auto t=queue[idx];localPlayback=!t.localPath.empty();v.duration=t.duration;v.position=restore?resumePosition:0;
         v.error.clear();v.lyrics.clear();setPlainLyrics(v,{});v.lyricsState=0;v.playing=demo;v.buffering=!demo;v.seekingEnabled=demo;
         playRequested=autoplay;requestedSeek=restore&&resumePosition>0;restorePending=false;lyricsFor.clear();saveDirty=true;
 
         ensureRadioQueue();
         if(demo){fontsChanged=true;v.lyrics=parseLrc("[00:00]让音乐从这里开始\n[00:06]波光映在城市的窗上\n[00:18]夜晚慢一点\n[00:28]我听见天亮之前的风");return;}
-        if(audio)audio->stop();audioGen=0;playStarted=Clock::now();clockAdvanced=false;auto p=provider;auto gen=++request;diag::log("play_request",gen,idx,queue.size());
+        if(audio)audio->stop();audioGen=0;playStarted=Clock::now();clockAdvanced=false;auto p=provider;auto gen=++request;
+        if(!t.localPath.empty()){
+            // Local music: no network request, no quality tiers; AudioPlayer already accepts files.
+            diag::log("local_play",gen,idx,queue.size());
+            v.actualQuality="本地文件";
+            const double pos=requestedSeek?resumePosition:0.0;requestedSeek=false;
+            audioGen=aud().open(t.localPath,playRequested,t.gainDb,t.peak,pos);
+            return;
+        }
+        diag::log("play_request",gen,idx,queue.size());
         v.actualQuality.clear();
         const auto wanted=playbackQualityKeys[size_t(v.musicQuality)];
         fMedia=mediaWorker.post([p,t,gen,wanted]{
@@ -1464,7 +1550,7 @@ struct App {
         } else if(!radioQueue&&v.shuffle&&dir<0&&!history.empty()){
             next=history.back();history.pop_back();v.queueIndex=-1;
         }
-        if(dir>0&&next>=int(queue.size())&&v.signedIn&&!accountChanging&&(!demo||radioQueue||!radioStock.empty())){
+        if(dir>0&&next>=int(queue.size())&&!localPlayback&&v.signedIn&&!accountChanging&&(!demo||radioQueue||!radioStock.empty())){
             radioAutoSuppressed=false;
             if(!continueRadio()&&!radioWaiting){
                 requestRadio(true);
@@ -1476,7 +1562,7 @@ struct App {
         start(next);
     }
     const std::vector<Track>& source(const std::string& s) const {
-        if(s=="liked")return likes;if(s=="results")return results;if(s=="queue"||s=="current")return queue;if(s=="playlist")return playlistTracks;return recommendations;
+        if(s=="liked")return likes;if(s=="results")return results;if(s=="queue"||s=="current")return queue;if(s=="playlist")return playlistTracks;if(s=="local")return localTracks;return recommendations;
     }
     void libraryMessage(std::string text){v.libraryNotice=std::move(text);libraryNoticeUntil=Clock::now()+std::chrono::seconds(4);}
     void editPlaylist(const ViewAction& a) {
@@ -1535,6 +1621,8 @@ struct App {
         if(k=="seek"||k=="volume"||k=="toggle"||k=="next"||k=="prev"||k=="shuffle"||k=="repeat"||
            k=="play"||k=="enqueue"||k=="play-next"||k=="clear-queue"||k=="remove"||k=="move-up"||k=="move-down")saveDirty=true;
         if(k=="theme")return;
+        if(k=="local-import"){importLocalFiles(false);return;}
+        if(k=="local-import-folder"){importLocalFiles(true);return;}
         if(k=="playlist-create"||k=="playlist-rename"||k=="playlist-delete"||k=="playlist-add-track"||k=="playlist-remove-track"||k=="playlist-unfavorite"){editPlaylist(a);return;}
         else if(k=="settings-open"){manageCache();requestSystemFonts();}
         else if(k=="fonts-open")requestSystemFonts();
@@ -1580,6 +1668,7 @@ struct App {
         else if(k=="settings-interlude"){v.interludeComments=!v.interludeComments;appearance.interludeComments=v.interludeComments;markAppearance();}
         else if(k=="interlude-comment"&&v.interludeComments&&a.text==v.current.id&&a.text!=v.interludeRequested&&v.queueIndex>=0&&v.queueIndex<int(queue.size())){
             const auto& t=queue[v.queueIndex];
+            if(!t.localPath.empty()){v.interludeRequested=t.id;v.interludeComment={};return;}
             v.interludeRequested=t.id;v.interludeComment={};
             if(commentMid==t.id&&v.commentsState==LoadState::Ready){
                 if(!hotComments.empty())v.interludeComment=hotComments.front();
@@ -1734,6 +1823,7 @@ struct App {
                 if(hit!=rows.end()){track=*hit;break;}
             }
             if(!track)return;
+            if(!track->localPath.empty())return; // local files have no online like state
             if(demo){if(on)likes.insert(likes.begin(),*track);else likes.erase(old);}
             else{
                 v.likePendingId=a.text;
@@ -2577,6 +2667,14 @@ bool foregroundFullscreenCovers(HWND hwnd){
     const RECT& m=mi.rcMonitor;
     return fr.left<=m.left+1&&fr.top<=m.top+1&&fr.right>=m.right-1&&fr.bottom>=m.bottom-1;
 }
+// Background idle hygiene: hand free CRT/process-heap pages back to Windows and
+// trim the working set while nothing is drawn. Required pages fault back in on
+// foreground restore (the normal Windows idle-trim behaviour).
+void trimBackgroundMemory(){
+    _heapmin();
+    HeapCompact(GetProcessHeap(),0);
+    SetProcessWorkingSetSize(GetCurrentProcess(),SIZE_T(-1),SIZE_T(-1));
+}
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);struct Uninit{~Uninit(){taskbarMedia.shutdown();CoUninitialize();}}uninit;
     int argc=0; auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
@@ -2797,6 +2895,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         // ---- Round 4: background-first lifecycle, on-demand graphics, fixtures ----
         Clock::time_point backgroundSince{},occludedSince{};
         bool gfxReady=false,autoHideDone=startHidden,autoRestoreDone=false,shotDone=false;
+        bool backgroundTrimmed=false;
+        const DWORD basePriority=GetPriorityClass(GetCurrentProcess());
         uint64_t presentCount=0,drawViewCount=0,suspendCount=0,resumeCount=0;
         const auto perfStart=Clock::now();
         auto startGraphics=[&]()->bool{
@@ -2909,6 +3009,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
                 if(backgroundSince==Clock::time_point{})backgroundSince=Clock::now();
                 app.setBackgroundMode(true);
                 if(gfxReady&&!lab.isOpen()&&Clock::now()-backgroundSince>=std::chrono::milliseconds(2000))suspendGraphics();
+                if(!gfxReady&&!backgroundTrimmed){
+                    backgroundTrimmed=true;
+                    trimBackgroundMemory();
+                    if(!sample&&basePriority)SetPriorityClass(GetCurrentProcess(),BELOW_NORMAL_PRIORITY_CLASS);
+                }
                 app.update(true);updateTaskbar();if(desktop)app.updateDesktop(*desktop);
                 if(trayPanel&&trayPanel->visible())trayPanel->update(app.trayPanelState(true));
                 // Event-driven wait: audio state changes signal audioWake; a
@@ -2922,6 +3027,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
             }
             backgroundSince={};occludedSince={};
             app.setBackgroundMode(false);
+            if(backgroundTrimmed){
+                backgroundTrimmed=false;
+                if(!sample&&basePriority)SetPriorityClass(GetCurrentProcess(),basePriority);
+            }
             if(!gfxReady){
                 if(!startGraphics()){
                     // Device recreation failed: keep audio alive and retry on

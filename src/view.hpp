@@ -16,6 +16,7 @@ struct ViewTrack {
     double duration = 0.0;
     bool liked = false;
     std::string albumMid,artistMid;
+    bool local=false; // 本地音乐（不显示红心/不请求在线歌词）
 };
 
 struct ViewLyric {
@@ -39,6 +40,9 @@ struct ViewComment {std::string id,author,text,avatar; int likes=0;std::int64_t 
 struct AmbientFrame;
 struct ViewState {
     std::vector<ViewTrack> recommendations, liked, results, queue;
+    std::vector<ViewTrack> localTracks;
+    bool localScanning=false;
+    std::string localNotice;
     std::vector<ViewLyric> lyrics;
     std::string unsyncedLyrics;
     SearchState searchState=SearchState::Idle;

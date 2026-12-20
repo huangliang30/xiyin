@@ -6,25 +6,26 @@
 
 C++20 · Direct3D 11 · ImGui / CaesarUI · Windows Media Foundation · CMake + Ninja
 
-> 当前状态：**阶段二（基础移植）**。已完成项目骨架、`IMusicProvider` 抽象与品牌替换；默认仍以 `Legacy QQ Provider` 适配实现跑通原 UI/音频/缓存回归（`provider.hpp/.cpp`）。**网易云音乐业务接入尚未开始（阶段三）**。
+> 当前状态：**阶段三（网易云音乐业务接入）已完成**。已实现 `NeteaseMusicProvider`（扫码登录与凭证安全存储、首页推荐、搜索、榜单/歌单/专辑/歌手、我的喜欢与歌单管理、播放地址、歌词、评论）与完整 UI 接入；阶段三收尾补齐 **本地音乐**（导入/扫描/元数据/封面/同名歌词/本地曲库）并移除遗留 QQ 适配实现。后续第三/四轮性能优化（前后台双模式、GPU 资源释放、事件驱动音频、按需网络）与 v0.1.1 安装包发布见 `docs/round3_*.md`、`docs/round4_*.md` 与 `docs/性能优化方案.md`。
 >
 > 本项目为非官方个人学习/研究项目，与网易云音乐、腾讯及任何第三方无关联；不提供破解会员、绕过版权限制或付费曲目下载的功能。
 
-## 当前包含（继承自 CaesarMusic，阶段二保持）
+## 主要功能
 
 - 原生 C++20 / Win32 / D3D11 / ImGui / Windows Media Foundation 架构，零 Electron / CEF / Qt / WebView2 / Node 运行时。
-- 液态玻璃材质与折射渲染、跟随封面取色、自定义壁纸。
-- 分级封面缓存（内存 LRU + 磁盘 LRU）、3 路图片并发、动态字形图集。
-- 播放队列、断点续播、双语歌词、桌面歌词、托盘面板、任务栏媒体按钮、系统字体选择。
-- 离线演示模式 `--demo` 与 UI 交互自测。
+- 网易云音乐接入：二维码登录（会话 DPAPI + Credential Manager 安全存储）、每日推荐、推荐歌单、榜单、搜索（歌曲/歌手/专辑）、歌单/专辑/歌手详情、我的喜欢、歌单增删改、私人漫游、播放地址（按音质降档）、歌词、评论。
+- **本地音乐**：导入文件或文件夹（MP3/FLAC/WAV/M4A/AAC/OGG/WMA/OPUS），Windows Shell 属性读取标题/歌手/专辑/时长，Shell 缩略图封面，同名 `.lrc` 歌词，本地曲库索引持久化与断点续播；本地曲目不请求在线歌词/红心。
+- 液态玻璃材质与折射渲染、跟随封面取色、自定义壁纸；分级封面缓存（内存 LRU + 磁盘 LRU）、3 路图片并发、动态字形图集、离线演示模式 `--demo` 与 UI 交互自测。
+- 播放队列、断点续播、双语歌词、桌面歌词、托盘面板、任务栏媒体按钮、全局媒体键、系统字体选择。
+- Background-First 前后台双模式：隐藏/最小化/被全屏遮挡时停止 UI 渲染并释放 D3D11 Device 等图形资源，恢复时按需重建；后台低唤醒事件等待。
 
-## 阶段二改动摘要
+## 阶段三完成摘要
 
-- 新增 `src/music_provider.hpp`：`IMusicProvider` 抽象接口与领域模型（`Track/Playlist/CatalogDetail/Comment/CommentPage/Account/Login`）。
-- `Provider`（原 QQ 适配）实现 `IMusicProvider`，并新增 `makeMusicProvider(baseUrl)` 工厂；`App` 只依赖接口与工厂。
-- 品牌替换：`CaesarMusic` → `NeteaseMusic`（可执行名、窗口类/标题、托盘、安装器、注册表键、缓存/日志目录、默认资源名、CMake 项目与目标名、CI 脚本）；新增原创品牌图标 `assets/NeteaseMusic.ico` 与简化 wordmark 数据 `src/brand_wordmark_data.hpp`。
-- 图标生成脚本与 wordmark 数据结构已随新品牌更新（未沿用原 CaesarMusic 品牌图形）。
-- 新增 `docs/stage2_port.md` 记录本阶段变更；审计文档已复制到 `docs/`。
+- `src/netease_provider.cpp/.hpp`、`netease_http.*`、`netease_json.*`、`netease_qr.*`、`netease_weapi.*`：完整网易云 Provider（会话、二维码登录、推荐/榜单/发现/搜索/详情/喜欢/歌单/播放/歌词/评论/电台）。
+- `src/main.cpp`、`src/view.cpp`：接入 `IMusicProvider` 工厂；QQ 文案、分享链接与页面语义替换为网易云音乐；隐藏已购音乐入口。
+- **本地音乐**：新增 `src/local_music.hpp/.cpp`、`tests/local_music_test.cpp`，`Track`/`ViewTrack` 增加本地标记与路径，`App` 增加本地曲库、导入/扫描 Worker、本地播放分支（直接 `AudioPlayer::open(localPath)`，不请求播放 URL/歌词接口）、本地封面加载（`Covers` 的 `local:` 键走 Shell 缩略图）、队列存档保存 `localPath`。
+- **遗留清理**：移除不再参与构建的旧 QQ 适配文件（`provider.cpp/.hpp`、`provider_playlist.inc`，可在 git 历史与上游 CaesarMusic 中追溯）。
+- 测试：`ctest` 33 项，32 通过；唯一失败 `music_cover_resize_queue` 为 1536×864 屏幕分辨率限制的既有环境失败。`music_local_music` 覆盖扫描/元数据回退/索引往返/同名歌词/ID 稳定；`music_audio_local` 覆盖本地 WAV 加载、播放、暂停、seek、结束。
 
 ## 本地构建与离线体验
 
@@ -48,35 +49,27 @@ ctest --test-dir build --output-on-failure
 .\build\戏音.exe --demo
 ```
 
-> 注：当前环境（本工作报告所在机器）缺少 MSVC / Windows SDK / CMake / Ninja，阶段二代码尚未在本机完成编译与测试验证；需在具备构建链的环境或 CI 中补测（详见 `docs/stage2_port.md` 的“未验证事项”）。
-
 ## 目录结构
 
 ```text
 NeteaseMusic/
 ├── CMakeLists.txt
-├── assets/                   # NeteaseMusic.ico / music_icon.rc
-├── docs/                     # 架构审计、性能分析、迁移方案、API 集成设计、stage2_port.md
+├── assets/                   # NeteaseMusic.ico / music_icon.rc（图标保持不变）
+├── docs/                     # 架构审计、性能分析、迁移方案、阶段记录与 round3/round4 文档
 ├── src/
 │   ├── main.cpp              # WinMain + App 控制器 + Gpu + Covers + FontPlan
 │   ├── view.cpp/.hpp         # ImGui 页面（ViewState → ViewAction）
 │   ├── music_provider.hpp    # IMusicProvider 抽象 + 领域模型 + 工厂声明
-│   ├── provider.cpp/.hpp     # 现有 QQ 适配实现（阶段三将移出构建/归档）
+│   ├── netease_provider.cpp/.hpp # 网易云音乐 Provider
+│   ├── netease_http.* / netease_json.* / netease_qr.* / netease_weapi.*
+│   ├── local_music.cpp/.hpp  # 本地音乐：扫描/Shell 元数据/封面/歌词/索引
 │   ├── audio.cpp/.hpp        # Windows Media Foundation 音频线程
 │   ├── cover_disk_cache.hpp  # 磁盘 LRU
-│   ├── ...                   # 其余继承模块
+│   ├── ...                   # 其余模块（托盘、桌面歌词、字体、任务栏媒体等）
 ├── tests/
 ├── tools/
 └── README.md
 ```
-
-## 待办（阶段三及以后）
-
-- 实现 `NeteaseMusicProvider`（登录/凭证安全存储、首页、搜索、歌单/专辑/歌手、我的音乐、播放地址、歌词、评论）。
-- 移除/归档 QQ 适配实现，清理 UI 中的 QQ 文案与页面语义。
-- 新增本地音乐（导入/扫描/元数据/封面）。
-- 性能基线实测（需构建工具链）：见 `docs/performance_analysis.md` 的 S1~S12 场景。
-- 安装包/便携版/Release 流程更新与验证。
 
 ## 开源协议
 

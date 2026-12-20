@@ -53,7 +53,7 @@ struct Box {
     float end() const {return x+w;}
     float bottom() const {return y+h;}
 };
-enum class Page { Home, Picks, Liked, Results, Playlist, Discover, Settings, Radio, Purchases };
+enum class Page { Home, Picks, Liked, Results, Playlist, Discover, Settings, Radio, Purchases, Local };
 enum class Panel { None, Account, Queue, Appearance };
 enum class PlaylistDialog { None, Create, Rename, Delete, AddTrack, RemoveTrack, Unfavorite };
 struct Local {
@@ -947,6 +947,37 @@ struct Frame {
             ImGui::SetCursorScreenPos(v(x,y+109));ImGui::Dummy({1,1});
         }
     }
+    void localContent(float x,float y,float w) {
+        const auto& songs=s.localTracks;
+        const bool scanning=s.localScanning;
+        const float bw1=104.f,bw2=96.f,gap=8.f;
+        float right=x+w;
+        bool playAll=false,folder=false,files=false;
+        if(!songs.empty()){playAll=cta("local-play",{right-122,y+10,122,38},"播放全部",true,true);right-=130.f;}
+        if(!scanning){
+            folder=cta("local-folder",{right-bw1,y+12,bw1,36},"导入文件夹",false,false);right-=bw1+gap;
+            files=cta("local-files",{right-bw2,y+12,bw2,36},"导入文件",false,false);right-=bw2+gap;
+        }
+        const float headW=std::max(120.f,right-x-12.f);
+        label(x,y+24,"本地音乐",ink,w<440.f?medium:title,headW);
+        const std::string sub=scanning?"正在扫描本地音乐…":!s.localNotice.empty()?s.localNotice:
+            songs.empty()?"导入电脑里的音乐文件，离线也能播放":std::to_string(songs.size())+" 首本地歌曲";
+        label(x,y+56,sub,muted,body,headW);
+        if(playAll)emit("play","local",0);
+        if(folder)emit("local-import-folder");
+        if(files)emit("local-import");
+        y+=89.f;
+        if(songs.empty()){
+            const float cx=x+w*.5f;
+            musicMark(cx,y+40,32,accent,scanning);
+            mid(cx,y+84,scanning?"正在扫描音乐文件…":"还没有本地音乐",muted,medium,w);
+            if(!scanning){
+                if(cta("local-empty-files",{cx-118,y+112,112,38},"导入文件",true,false))emit("local-import");
+                if(cta("local-empty-folder",{cx+6,y+112,112,38},"导入文件夹",false,false))emit("local-import-folder");
+            }
+            ImGui::SetCursorScreenPos(v(x,y+168));ImGui::Dummy({1,1});
+        } else rows(songs,"local",x-7,y,w+14);
+    }
     void playlistContent(float x,float y,float w) {
         const auto& p=s.selectedPlaylist;
         const bool loading=s.playlistState==LoadState::Loading||s.playlistState==LoadState::Idle;
@@ -1091,18 +1122,18 @@ struct Frame {
         ImGui::BeginChild("sidebar-library",{side*scale,navHeight*scale},0,smoothListFlags);
         smoothListScroll();
         const float offset=ImGui::GetScrollY()/scale;
-        const char* names[]={"首页","推荐歌曲","榜单与歌单","我的喜欢","私人漫游","已购音乐","搜索结果"};
-        constexpr Page nav[]={Page::Home,Page::Picks,Page::Discover,Page::Liked,Page::Radio,Page::Purchases,Page::Results};
+        const char* names[]={"首页","推荐歌曲","榜单与歌单","我的喜欢","私人漫游","本地音乐","搜索结果"};
+        constexpr Page nav[]={Page::Home,Page::Picks,Page::Discover,Page::Liked,Page::Radio,Page::Local,Page::Results};
         const Page activePage=u.page!=Page::Playlist?u.page:discoveryDetail()?Page::Discover:
                               catalogDetail()?u.detailBack:Page::Playlist;
         const bool hasSearch=!u.submitted.empty()||activePage==Page::Results;
-        const float rows[]={137,176,215,254,293,332,s.signedIn?371.f:293.f};
-        const float ownTop=rows[6]+(hasSearch?41.f:0.f);
         const auto visibleNav=[&](int i){
-            if(nav[i]==Page::Purchases)return false; // 网易云接入后无"已购音乐"页面
             if(nav[i]==Page::Radio)return s.signedIn;
             return nav[i]!=Page::Results||hasSearch;
         };
+        float rows[IM_ARRAYSIZE(nav)]{};
+        { float py=137.f; for(int i=0;i<IM_ARRAYSIZE(nav);++i){rows[i]=py;if(visibleNav(i))py+=39.f;} }
+        const float ownTop=rows[6]+(hasSearch?41.f:0.f);
         auto extent=[](bool folded,size_t size){return 39.f+(folded?0.f:39.f*std::max(1,int(size)));};
         const float savedTop=ownTop+extent(u.ownFolded,s.ownPlaylists.size());
         const float listEnd=savedTop+extent(u.savedFolded,s.savedPlaylists.size());
@@ -1138,7 +1169,6 @@ struct Frame {
                 u.go(nav[i]);
                 if(nav[i]==Page::Discover)emit("discover-open");
                 if(nav[i]==Page::Radio){u.resetRadio=true;emit("personal-fm");}
-                if(nav[i]==Page::Purchases)emit("purchased");
             }
             bool active=nav[i]==activePage;
             if(!active&&h.hover>0)box({pad,y-18,side-pad*2,36},alpha(ink,h.hover*.055f),12);
@@ -1155,13 +1185,7 @@ struct Frame {
                     d()->PathStroke(tone,0,1.5f*scale);
                 }
             }
-            if(nav[i]==Page::Purchases){
-                const C tone=readableInk(x,y,c);
-                edge({x-7.6f,y-4.8f,15.2f,12.8f},tone,3.f,1.55f);
-                d()->PathArcTo(v(x,y-4.6f),3.9f*scale,pi,2*pi,14);
-                d()->PathStroke(tone,0,1.55f*scale);
-                stroke(x-2.7f,y+1,x-.7f,y+3.1f,tone,1.4f);stroke(x-.7f,y+3.1f,x+2.9f,y-.5f,tone,1.4f);
-            }
+            if(nav[i]==Page::Local)icon(Icon::Album,x,y,20,readableInk(x,y,c));
             if(nav[i]==Page::Results){d()->AddCircle(v(x-2,y-2),6.3f*scale,c,24,1.65f*scale);stroke(x+2,y+2,x+7,y+7,c,1.7f);}
             if(opacity>.005f)label(56,y,names[i],alpha(active?accent:ink,opacity),body,side-76);
         }
@@ -1354,7 +1378,7 @@ struct Frame {
         const bool active=queueRow?index==s.queueIndex:selected(tr);
         ImGui::PushID(source); ImGui::PushID(index);
         const float cx=b.end()-21,cy=b.midY();
-        const bool canLike=s.canLike&&!queueRow&&!compact;
+        const bool canLike=s.canLike&&!queueRow&&!compact&&!tr.local;
         const float extras=compact?0:queueRow?94.f:canLike?76.f:40.f;
         const float cw=b.w-extras;
         auto h=hit("song",{b.x,b.y,cw,b.h},nullptr);
@@ -1604,6 +1628,8 @@ struct Frame {
             catalogContent(x,y,w,u.page==Page::Purchases);
         } else if(u.page==Page::Radio) {
             radioContent(x,y,w);
+        } else if(u.page==Page::Local) {
+            localContent(x,y,w);
         } else if(onPlaylist) {
             playlistContent(x,y,w);
         } else {
@@ -1860,7 +1886,7 @@ struct Frame {
         const float leftRoom=center-span*.5f-pad-14;
         const float miniOpacity=1.f-smooth(u.flight/.23f);
         const bool compactSong=current()&&miniOpacity>0;
-        const bool heartVisible=compactSong&&s.canLike&&leftRoom>a+117.f;
+        const bool heartVisible=compactSong&&s.canLike&&!s.current.local&&leftRoom>a+117.f;
         const auto& artist=singer(s.current);
         const float infoWidth=heartVisible?std::max(width(s.current.title,body),width(artist,body)):0.f;
         const float heartX=pad+std::min(leftRoom-17.f,a+std::max(116.f,infoWidth+40.f));
@@ -2377,7 +2403,8 @@ struct Frame {
         ImFont* artistFont=s.playerArtistFont?s.playerArtistFont:(stack?body:medium);
         const auto& name=s.current.title;
         const auto& artist=singer(s.current);
-        const float nameW=stack?W-(s.canLike?136.f:50.f):a-(s.canLike?36.f:0.f);
+        const bool canLike=s.canLike&&!s.current.local;
+        const float nameW=stack?W-(canLike?136.f:50.f):a-(canLike?36.f:0.f);
         const float artistW=stack?W-50.f:a;
         const float titleY=art.bottom()+(stack?24.f:39.f)+y0;
         const float artistY=art.bottom()+(stack?48.f:71.f)+y0;
@@ -2385,7 +2412,7 @@ struct Frame {
         label(nameAnchor,titleY,name,ink,nameFont,nameW,align);
         label(nameAnchor,artistY,artist,muted,artistFont,artistW,align);
         const float nameSpan=width(name,nameFont),artistSpan=width(artist,artistFont);
-        if(s.canLike){
+        if(canLike){
             const float likeX=stack?nameAnchor+std::min(nameW,nameSpan)*.5f+26.f:art.end()-14.f;
             likeButton("player-like",likeX,titleY,stack?20.f:23.f,s.current,details>.6f);
         }
@@ -3132,6 +3159,7 @@ ViewAction DrawView(const ViewState& state) {
     if(ui.context!=ImGui::GetCurrentContext()) {
         ui=Local{};ui.context=ImGui::GetCurrentContext();
         if(state.preview=="liked"||state.preview=="liked-queue")ui.page=Page::Liked;
+        if(state.preview=="local")ui.page=Page::Local;
         if(state.preview=="playlist")ui.page=Page::Playlist;
         if(state.preview=="settings"||state.preview=="settings-font"||state.preview=="settings-fonts"||
            state.preview=="settings-fonts-picker"||state.preview=="settings-cache"){

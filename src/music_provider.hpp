@@ -18,6 +18,7 @@ struct Track {
     std::string songId; // numeric song ID for comment threads (may equal id)
     double gainDb = 0, peak = 0; // optional loudness; neutral when absent
     std::string albumMid, artistMid; // provider identifiers for album/artist detail links
+    std::string localPath; // 非空 = 本地音乐文件（UTF-8 路径）；为空 = 在线曲目
 };
 struct Playlist {
     std::string id, title, cover, creator, description;
@@ -104,7 +105,7 @@ protected:
     IMusicProvider() = default;
 };
 
-// Provider 工厂（阶段二：默认仍返回 QQ 适配实现；阶段三替换为网易云实现）。
+// Provider 工厂（返回网易云音乐实现）。
 // baseUrl 保留用于兼容旧的本地适配端点与测试；新 Provider 不得默认依赖它。
 std::shared_ptr<IMusicProvider> makeMusicProvider(std::string baseUrl);
 

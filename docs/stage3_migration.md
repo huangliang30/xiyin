@@ -130,3 +130,11 @@
 - 未引入新的第三方库：JSON 使用现有 WinRT `Windows.Data.Json`（`windowsapp.lib`），QR 编码为自行实现的精简算法，PNG 用 WIC（系统组件），HTTP 用 WinHTTP。
 - 图标为 Pillow/PowerShell 生成的原创占位“N”图；wordmark 为原创简化轮廓。
 - 代码许可证沿用 MIT（保留 `Copyright (c) 2026 Caesar-SDK`）。
+
+## 9. 阶段三收尾（2026-12-20）
+
+- **本地音乐已实现**（§7 第 4 项）：新增 `src/local_music.hpp/.cpp`（文件/文件夹选择与扫描、Windows Shell 属性元数据、Shell 缩略图封面、同名 `.lrc` 歌词、本地曲库索引）与 `tests/local_music_test.cpp`；`App`/`ViewState`/`Covers`/播放队列接入，本地曲目直接经 `AudioPlayer::open(localPath)` 播放，不请求在线播放 URL / 歌词，列表不显示红心。
+- **旧 QQ 文件已清理**（§7 第 6 项）：删除已移出构建的 `src/provider.cpp`、`src/provider.hpp`、`src/provider_playlist.inc`（git 历史与上游 CaesarMusic 可追溯）。
+- **真实账号接口**（§7 第 1 项）在后续轮次已联调验证：`created=6/saved=5`、喜欢列表 760 首、歌单写操作等（见 `docs/round3_results.md`）。
+- 性能基线/优化（§7 第 5 项）与安装包/Release 流程在第三、四轮完成（`docs/round3_*.md`、`docs/round4_*.md`、`docs/性能优化方案.md`、v0.1.1 Release）。
+- README 已同步更新为阶段三完成状态。

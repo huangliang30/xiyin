@@ -27,7 +27,7 @@ public:
     ~AudioPlayer();
     AudioPlayer(const AudioPlayer&) = delete;
     AudioPlayer& operator=(const AudioPlayer&) = delete;
-    // QQ per-track loudness: dB gain and peak amplitude. (0,0) = unmeasured.
+    // Per-track loudness: dB gain and peak amplitude. (0,0) = unmeasured.
     std::uint64_t open(std::string urlOrPath, bool autoplay = true,
                        double gainDb = 0, double peak = 0,
                        double startPosition = 0.0);

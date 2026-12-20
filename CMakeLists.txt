@@ -5,7 +5,7 @@ set(CAESARUI_BUILD_GALLERY OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CAESARUI_SOURCE_DIR}" caesarui)
 set(backend "${CAESARUI_SOURCE_DIR}/third_party/imgui/backends")
-add_executable(NeteaseMusic WIN32 src/main.cpp src/view.cpp src/netease_provider.cpp src/netease_http.cpp src/netease_json.cpp src/netease_qr.cpp src/netease_weapi.cpp src/audio.cpp src/desktop_lyrics.cpp src/tray_panel.cpp src/system_fonts.cpp
+add_executable(NeteaseMusic WIN32 src/main.cpp src/view.cpp src/netease_provider.cpp src/netease_http.cpp src/netease_json.cpp src/netease_qr.cpp src/netease_weapi.cpp src/audio.cpp src/desktop_lyrics.cpp src/tray_panel.cpp src/system_fonts.cpp src/local_music.cpp
   "${backend}/imgui_impl_dx11.cpp" "${backend}/imgui_impl_win32.cpp")
 # Same PNG-backed icon group in Explorer, window chrome and ImGui. Invoke RC
 # directly on MSVC/Ninja to avoid localized cmcldeps include parsing.
@@ -47,7 +47,7 @@ set_property(SOURCE src/main.cpp APPEND PROPERTY OBJECT_DEPENDS "${CMAKE_CURRENT
 target_compile_features(NeteaseMusic PRIVATE cxx_std_20)
 target_compile_definitions(NeteaseMusic PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(NeteaseMusic PRIVATE CaesarUI::DX11 d3d11 dwmapi dxgi dwrite windowscodecs winhttp
-  crypt32 bcrypt shell32 advapi32 ole32 mfplat mfuuid oleaut32 shlwapi windowsapp runtimeobject gdiplus gdi32 user32 comctl32 comdlg32)
+  crypt32 bcrypt shell32 advapi32 ole32 mfplat mfuuid oleaut32 shlwapi windowsapp runtimeobject gdiplus gdi32 user32 comctl32 comdlg32 propsys)
 if(MSVC)
   target_compile_options(NeteaseMusic PRIVATE /W4 /EHsc)
 endif()
@@ -107,3 +107,11 @@ target_compile_features(music_audio_test PRIVATE cxx_std_20)
 target_compile_options(music_audio_test PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8;/W4;/EHsc>")
 target_link_libraries(music_audio_test PRIVATE mfplat mfuuid ole32 oleaut32 shlwapi)
 add_test(NAME music_audio_local COMMAND music_audio_test)
+
+add_executable(music_local_music_test tests/local_music_test.cpp src/local_music.cpp)
+target_include_directories(music_local_music_test PRIVATE src)
+target_compile_features(music_local_music_test PRIVATE cxx_std_20)
+target_compile_definitions(music_local_music_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(music_local_music_test PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8;/W4;/EHsc>")
+target_link_libraries(music_local_music_test PRIVATE ole32 shell32 user32 gdi32 propsys uuid)
+add_test(NAME music_local_music COMMAND music_local_music_test)
