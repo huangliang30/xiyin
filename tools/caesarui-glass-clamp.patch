@@ -1,0 +1,20 @@
+diff --git a/ui/include/ice_glass/dx11.hpp b/ui/include/ice_glass/dx11.hpp
+index 53e93db..3619b68 100644
+--- a/ui/include/ice_glass/dx11.hpp
++++ b/ui/include/ice_glass/dx11.hpp
+@@ -232,7 +232,14 @@ float4 glass(V i) : SV_Target {
+     // rail seam. Otherwise the top/bottom lips can pull in a second copy
+     // of an entire label, even though the centre itself is untouched.
+     if(edgeOnly&&overhang>.01)warp.y=clamp(warp.y,-8.*s,8.*s);
+-    float2 uv=(i.pos.xy-warp)/canvas.xy;
++    // The source is a snapshot of the current target, so it contains any UI
++    // text already painted around the lens. A negative bend at the rim would
++    // otherwise pull those labels into the face as a squeezed second copy.
++    // Keep the refraction inside the lens rectangle; edge-only lenses keep
++    // their overhang behaviour unchanged.
++    float2 samplePos=i.pos.xy-warp;
++    if(!edgeOnly)samplePos=clamp(samplePos,rect.xy,rect.xy+rect.zw);
++    float2 uv=samplePos/canvas.xy;
+     float3 b=frostSample(uv,density*(4.8-2.3*ridge)*s);
+     float luma=dot(b,float3(.2126,.7152,.0722));
+     float isLight=optics.w<0.?smoothstep(.30,.74,luma):saturate(optics.w);
