@@ -13,7 +13,7 @@ on:
       caesarui_ref:
         description: 'CaesarUI branch, tag, or commit'
         required: false
-        default: '5e62d6d'
+        default: '5e62d6dded8ead3f815f9617e6029244b483c1fd'
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.caesarui_repo || vars.CAESARUI_REPO || 'Caesar-SDK/CaesarUI' }}
-          ref: ${{ inputs.caesarui_ref || vars.CAESARUI_REF || '5e62d6d' }}
+          ref: ${{ inputs.caesarui_ref || vars.CAESARUI_REF || '5e62d6dded8ead3f815f9617e6029244b483c1fd' }}
           path: CaesarUI
           token: ${{ secrets.CAESARUI_TOKEN || github.token }}
 
