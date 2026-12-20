@@ -1,0 +1,27 @@
+# Build outputs
+/build/
+/out/
+CMakeUserPresets.json
+
+# Visual Studio / IDEs
+/.vs/
+/.vscode/
+/.idea/
+*.user
+*.suo
+*.sln.docstates
+*.VC.db
+*.VC.opendb
+
+# Runtime / debug artifacts
+imgui.ini
+*.log
+*.dmp
+*.pdb
+*.exe
+*.dll
+
+# OS clutter
+Thumbs.db
+Desktop.ini
+.DS_Store
