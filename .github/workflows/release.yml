@@ -103,7 +103,8 @@ jobs:
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dev' }
           $distDir = Join-Path $root 'dist'
           New-Item -ItemType Directory -Path $distDir -Force | Out-Null
-          $setupExe = Join-Path $distDir "戏音-$tag-Setup-x64.exe"
+          # ASCII asset name: GitHub release uploads strip non-ASCII characters.
+          $setupExe = Join-Path $distDir "Xiyin-$tag-Setup-x64.exe"
 
           & "$root\NeteaseMusic\tools\build-setup.ps1" `
             -AppExe "$root\NeteaseMusic\build\戏音.exe" `

@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory=$true)][string]$AppExe,
     [Parameter(Mandatory=$true)][string]$CrtDir,
     [Parameter(Mandatory=$true)][string]$MakeNsis,
-    [string]$Output = 'build\戏音-Setup-x64.exe',
+    [string]$Output = 'build\Xiyin-Setup-x64.exe',
     [switch]$Smoke
 )
 $ErrorActionPreference = 'Stop'
