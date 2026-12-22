@@ -12,6 +12,7 @@ namespace music {
 // Pure parser/serializer helpers exposed for offline fixture tests (no HTTP/login/IO).
 namespace netease_fixture {
 bool run();
+PlaybackErrorKind classifyPlaybackData(int dataCode, long long fee, long long payed, bool hasUrl);
 }
 
 class NeteaseMusicProvider final : public IMusicProvider {
@@ -58,6 +59,8 @@ public:
     PlaybackStream playStream(const Track& track, std::string_view preferred = "exhigh") const override;
     std::string playUrl(const Track& track) const override;
     std::string lyric(const Track& track) const override;
+    listensync::ServerData listenServerData() const override;
+    listensync::AccountSession listenAccountSession() const override;
 
     struct State; // public so free helper functions can operate on it; not part of the abstract contract.
 private:

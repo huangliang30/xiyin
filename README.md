@@ -6,7 +6,7 @@
 
 C++20 · Direct3D 11 · ImGui / CaesarUI · Windows Media Foundation · CMake + Ninja
 
-> 当前状态：**阶段三（网易云音乐业务接入）已完成**。已实现 `NeteaseMusicProvider`（扫码登录与凭证安全存储、首页推荐、搜索、榜单/歌单/专辑/歌手、我的喜欢与歌单管理、播放地址、歌词、评论）与完整 UI 接入；阶段三收尾补齐 **本地音乐**（导入/扫描/元数据/封面/同名歌词/本地曲库）并移除遗留 QQ 适配实现。后续第三/四轮性能优化（前后台双模式、GPU 资源释放、事件驱动音频、按需网络、后台工作集裁剪与降优先级）与 v0.1.2 安装包发布见 `docs/round3_*.md`、`docs/round4_*.md` 与 `docs/性能优化方案.md`。
+> 当前状态：**阶段三（网易云音乐业务接入）已完成**。已实现 `NeteaseMusicProvider`（扫码登录与凭证安全存储、首页推荐、搜索、榜单/歌单/专辑/歌手、我的喜欢与歌单管理、播放地址、歌词、评论）与完整 UI 接入；阶段三收尾补齐 **本地音乐**（导入/扫描/元数据/封面/同名歌词/本地曲库）并移除遗留 QQ 适配实现。后续第三/四轮性能优化（前后台双模式、GPU 资源释放、事件驱动音频、按需网络、后台工作集裁剪与降优先级）与 v0.1.2 安装包发布见 `docs/round3_*.md`、`docs/round4_*.md` 与 `docs/性能优化方案.md`。听歌历史/时长同步（`ListenSync`）与听歌统计页见 `docs/listen_sync.md`。
 >
 > 本项目为非官方个人学习/研究项目，与网易云音乐、腾讯及任何第三方无关联；不提供破解会员、绕过版权限制或付费曲目下载的功能。
 
@@ -14,6 +14,7 @@ C++20 · Direct3D 11 · ImGui / CaesarUI · Windows Media Foundation · CMake + 
 
 - 原生 C++20 / Win32 / D3D11 / ImGui / Windows Media Foundation 架构，零 Electron / CEF / Qt / WebView2 / Node 运行时。
 - 网易云音乐接入：二维码登录（会话 DPAPI + Credential Manager 安全存储）、每日推荐、推荐歌单、榜单、搜索（歌曲/歌手/专辑）、歌单/专辑/歌手详情、我的喜欢、歌单增删改、私人漫游、播放地址（按音质降档）、歌词、评论。
+- 听歌历史与时长同步：独立 `ListenSync` 模块基于音频引擎真实播放位置累计（暂停/缓冲/拖动不计时），默认有效播放 ≥90% 才入队；`startplay`/`play` 经 clientlog eapi 上报，断网/失败持久化重试并按账号隔离。前台「听歌统计」页分区展示本地统计（今日/本周/本月/累计、最近记录、每日统计、最常听歌曲/歌手）与网易云服务端数据（最近播放、周排行、今日收听、本周/本月、累计时长、年度报告）。本地统计与服务端数据严格区分；接口回执 200 不等于已入账，以服务端数据为准（实测账号端入账未生效，详见 `docs/listen_sync.md`）。
 - **本地音乐**：导入文件或文件夹（MP3/FLAC/WAV/M4A/AAC/OGG/WMA/OPUS），Windows Shell 属性读取标题/歌手/专辑/时长，Shell 缩略图封面，同名 `.lrc` 歌词，本地曲库索引持久化与断点续播；本地曲目不请求在线歌词/红心。
 - 液态玻璃材质与折射渲染、跟随封面取色、自定义壁纸；分级封面缓存（内存 LRU + 磁盘 LRU）、3 路图片并发、动态字形图集、离线演示模式 `--demo` 与 UI 交互自测。
 - 播放队列、断点续播、双语歌词、桌面歌词、托盘面板、任务栏媒体按钮、全局媒体键、系统字体选择。
@@ -63,6 +64,7 @@ NeteaseMusic/
 │   ├── netease_provider.cpp/.hpp # 网易云音乐 Provider
 │   ├── netease_http.* / netease_json.* / netease_qr.* / netease_weapi.*
 │   ├── local_music.cpp/.hpp  # 本地音乐：扫描/Shell 元数据/封面/歌词/索引
+│   ├── listen_sync.cpp/.hpp  # ListenSync：会话采集/统计/待同步队列/服务端数据模型
 │   ├── audio.cpp/.hpp        # Windows Media Foundation 音频线程
 │   ├── cover_disk_cache.hpp  # 磁盘 LRU
 │   ├── ...                   # 其余模块（托盘、桌面歌词、字体、任务栏媒体等）

@@ -1,10 +1,12 @@
 #include "netease_weapi.hpp"
+#include "text_util.hpp"
 #include <windows.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
 #include <algorithm>
 #include <array>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -12,6 +14,8 @@
 
 namespace music::netease {
 namespace {
+
+using text::urlEncode;
 
 constexpr char kPresetKey[] = "0CoJUm6Qyw8W8jud";
 constexpr char kIv[] = "0102030405060708";
@@ -21,17 +25,6 @@ constexpr char kModulusHex[] =
     "e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4"
     "ee341f56135fccf695280104e0312ecbda92557c93870114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d813"
     "cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7";
-
-std::string urlEncode(std::string_view s) {
-    static constexpr char hex[] = "0123456789ABCDEF";
-    std::string out;
-    for (unsigned char c : s) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~') out += char(c);
-        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
-    }
-    return out;
-}
 
 std::vector<unsigned char> hexDecode(std::string_view hex) {
     auto val = [](char c) -> int {

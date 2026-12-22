@@ -2,6 +2,7 @@
 #include "netease_json.hpp"
 #include "netease_qr.hpp"
 #include "netease_weapi.hpp"
+#include "text_util.hpp"
 #include "diag.hpp"
 #include <winrt/Windows.Foundation.Collections.h>
 #include <windows.h>
@@ -15,7 +16,9 @@
 #include <cmath>
 #include <cstdio>
 #include <mutex>
+#include <random>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 #ifdef GetObject
@@ -34,6 +37,10 @@ namespace {
 
 using netease::Json;
 using netease::JsonArray;
+using text::jsonEscape;
+using text::trim;
+using text::jsonString;
+using text::urlEncode;
 
 constexpr const char* kDefaultBase = "https://music.163.com";
 constexpr auto kStored = L"NeteaseMusic/NeteaseCloudMusic/session-v1";
@@ -52,39 +59,11 @@ struct Apartment {
     }
 };
 
-std::string urlEncode(std::string_view s) {
-    static constexpr char hex[] = "0123456789ABCDEF";
-    std::string out;
-    for (unsigned char c : s) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~') out += char(c);
-        else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
-    }
-    return out;
-}
-
 std::string formEncode(const std::vector<std::pair<std::string, std::string>>& fields) {
     std::string out;
     for (const auto& [k, v] : fields) {
         if (!out.empty()) out += '&';
         out += urlEncode(k) + "=" + urlEncode(v);
-    }
-    return out;
-}
-
-std::string jsonEscape(std::string_view s) {
-    std::string out;
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", c); out += b; }
-                else out += char(c);
-        }
     }
     return out;
 }
@@ -299,7 +278,7 @@ Session loadSession() {
         while (pos < cookieHeader.size()) {
             auto semi = cookieHeader.find(';', pos);
             if (semi == std::string::npos) semi = cookieHeader.size();
-            auto part = netease::trim(std::string_view(cookieHeader).substr(pos, semi - pos));
+            auto part = text::trim(std::string_view(cookieHeader).substr(pos, semi - pos));
             auto eq = part.find('=');
             if (eq != std::string::npos && eq > 0) s.cookies.set(part.substr(0, eq), part.substr(eq + 1));
             pos = semi + 1;
@@ -407,6 +386,62 @@ Json apiJson(const NeteaseMusicProvider::State& st, const Session& s, const std:
     return netease::parseJson(r.body);
 }
 
+namespace {
+std::string randomToken(std::size_t n, bool hexOnly) {
+    static constexpr char hex[] = "0123456789abcdef";
+    static constexpr char alnum[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    static thread_local std::mt19937_64 rng([] {
+        std::random_device rd;
+        std::seed_seq seq{rd(), rd(), rd(), rd(), rd(), rd(), rd(), rd()};
+        return std::mt19937_64(seq);
+    }());
+    std::string out; out.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) out += (hexOnly ? hex : alnum)[rng() % (hexOnly ? 16 : 36)];
+    return out;
+}
+bool hasCookie(const std::string& header, std::string_view name) {
+    std::size_t pos = 0;
+    while (pos < header.size()) {
+        auto semi = header.find(';', pos);
+        if (semi == std::string::npos) semi = header.size();
+        auto part = std::string_view(header).substr(pos, semi - pos);
+        while (!part.empty() && part.front() == ' ') part.remove_prefix(1);
+        if (part.size() > name.size() && part.compare(0, name.size(), name) == 0 && part[name.size()] == '=') return true;
+        pos = semi + 1;
+    }
+    return false;
+}
+// Non-auth client cookies that the web/third-party clients send with weapi
+// writes. They are appended only when the session does not already carry them;
+// MUSIC_U/__csrf keep their stored values.
+std::string requestCookieHeader(const Session& s) {
+    static const std::string defaults = [] {
+        const auto nuid = randomToken(32, true);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        return "os=pc; appver=2.9.7; osver=Microsoft-Windows-10-Professional-build-19045-64bit; channel=netease; deviceId=" +
+               randomToken(32, true) + "; __remember_me=true; ntes_kaola_ad=1; _ntes_nuid=" + nuid +
+               "; _ntes_nnid=" + nuid + "," + std::to_string(ms) + "; WNMCID=" + randomToken(6, false) + "." +
+               std::to_string(ms) + ".01.0; WEVNSM=1.0.0; NMTID=00O" + randomToken(19, false);
+    }();
+    std::string header = s.cookies.header();
+    std::size_t pos = 0;
+    while (pos < defaults.size()) {
+        auto semi = defaults.find(';', pos);
+        if (semi == std::string::npos) semi = defaults.size();
+        auto part = defaults.substr(pos, semi - pos);
+        while (!part.empty() && part.front() == ' ') part.erase(part.begin());
+        auto eq = part.find('=');
+        if (eq != std::string::npos && !hasCookie(header, part.substr(0, eq))) {
+            if (!header.empty()) header += "; ";
+            header += part;
+        }
+        pos = semi + 1;
+    }
+    return header;
+}
+} // namespace
+
 // POST to a weapi endpoint with the double-AES/RSA payload. Returns the parsed JSON response.
 Json weapiPost(const NeteaseMusicProvider::State& st, const Session& s, const std::string& path,
                const std::string& jsonBody, size_t maxBody = 4u << 20) {
@@ -417,14 +452,13 @@ Json weapiPost(const NeteaseMusicProvider::State& st, const Session& s, const st
     req.url = st.url(path);
     req.body = "params=" + payload.params + "&encSecKey=" + payload.encSecKey;
     req.headers = {{"User-Agent", kUserAgent}, {"Referer", "https://music.163.com/"}, {"Content-Type", "application/x-www-form-urlencoded"}};
-    req.cookie = s.cookies.header();
+    req.cookie = requestCookieHeader(s);
     auto r = netease::httpRequest(st.stop, req, maxBody);
     if (r.status < 200 || r.status >= 300) throw std::runtime_error("音乐服务返回 HTTP " + std::to_string(r.status));
     if (r.body.empty()) throw std::runtime_error("服务未返回结果");
     return netease::parseJson(r.body);
 }
 std::string csrfToken(const Session& s) { return s.cookies.get("__csrf"); }
-std::string jsonStr(const std::string& s) { return "\"" + jsonEscape(s) + "\""; }
 
 void checkCode(const Json& root, const char* what) {
     auto code = netease::getInt(root, {L"code"}, 200);
@@ -567,7 +601,7 @@ Login NeteaseMusicProvider::pollLogin() {
         while (pos < cookieText.size()) {
             auto semi = cookieText.find(';', pos);
             if (semi == std::string::npos) semi = cookieText.size();
-            auto part = netease::trim(std::string_view(cookieText).substr(pos, semi - pos));
+            auto part = text::trim(std::string_view(cookieText).substr(pos, semi - pos));
             auto eq = part.find('=');
             if (eq != std::string::npos && eq > 0) current.cookies.set(part.substr(0, eq), part.substr(eq + 1));
             pos = semi + 1;
@@ -630,7 +664,7 @@ void NeteaseMusicProvider::logout() {
 
 std::vector<Track> NeteaseMusicProvider::search(const std::string& query) const {
     Apartment apartment;
-    auto q = netease::trim(query);
+    auto q = text::trim(query);
     if (q.empty()) return {};
     auto s = state_->snapshot();
     auto root = apiJson(*state_, s, "/api/search/get?s=" + urlEncode(q) + "&type=1&limit=30&offset=0");
@@ -641,7 +675,7 @@ std::vector<Track> NeteaseMusicProvider::search(const std::string& query) const 
 
 std::vector<Playlist> NeteaseMusicProvider::searchAlbums(const std::string& query) const {
     Apartment apartment;
-    auto q = netease::trim(query);
+    auto q = text::trim(query);
     if (q.empty()) return {};
     auto s = state_->snapshot();
     auto root = apiJson(*state_, s, "/api/search/get?s=" + urlEncode(q) + "&type=10&limit=24&offset=0");
@@ -654,7 +688,7 @@ std::vector<Playlist> NeteaseMusicProvider::searchAlbums(const std::string& quer
 
 std::vector<Playlist> NeteaseMusicProvider::searchArtists(const std::string& query) const {
     Apartment apartment;
-    auto q = netease::trim(query);
+    auto q = text::trim(query);
     if (q.empty()) return {};
     auto s = state_->snapshot();
     auto root = apiJson(*state_, s, "/api/search/get?s=" + urlEncode(q) + "&type=100&limit=24&offset=0");
@@ -902,13 +936,47 @@ void NeteaseMusicProvider::setLiked(const Track& track, bool liked) const {
     auto s = state_->snapshot();
     requireLogin(s);
     if (!validNumericId(track.id)) throw std::runtime_error("歌曲标识无效");
-    std::scoped_lock lock(state_->writeMutex);
-    auto root = weapiPost(*state_, s, "/api/radio/like",
-        "{\"alg\":\"itembased\",\"trackId\":" + track.id + ",\"like\":" +
-        (liked ? "true" : "false") + ",\"time\":\"3\",\"csrf_token\":" + jsonStr(csrfToken(s)) + "}");
-    auto code = netease::getInt(root, {L"code"}, 200);
-    if (code != 200) throw std::runtime_error(netease::getString(root, {L"message", L"msg"}).empty()
-                                                   ? "收藏操作未确认" : netease::getString(root, {L"message", L"msg"}));
+    // The weapi transport lives under /weapi/ (other weapi writes, e.g. playlist
+    // creation, already use that prefix). Keep the documented radio/like query
+    // parameters alongside the encrypted body.
+    const std::string likeValue = liked ? "true" : "false";
+    const std::string path = "/weapi/radio/like?alg=itembased&trackId=" + track.id + "&like=" + likeValue + "&time=3";
+    const std::string body = "{\"alg\":\"itembased\",\"trackId\":" + track.id + ",\"like\":" + likeValue +
+        ",\"time\":\"3\",\"csrf_token\":" + jsonString(csrfToken(s)) + "}";
+    // NetEase intermittently refuses like writes with -460 (risk control) or
+    // 405 (too frequent). The write is idempotent for a fixed like value, so
+    // retry with backoff before reporting failure.
+    bool ok = false;
+    int code = 0;
+    std::string message;
+    for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+        Json root;
+        try {
+            std::scoped_lock lock(state_->writeMutex);
+            root = weapiPost(*state_, s, path, body);
+        } catch (const std::exception& e) {
+            message = e.what();
+            const std::string fault = message;
+            if (attempt == 2 || fault.find("取消") != std::string::npos || fault.find("登录") != std::string::npos)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(attempt == 0 ? 700 : 2800));
+            continue;
+        }
+        code = netease::getInt(root, {L"code"}, 200);
+        if (code == 200) { ok = true; break; }
+        const auto serverMessage = netease::getString(root, {L"message", L"msg"});
+        if (!serverMessage.empty()) message = serverMessage;
+        diag::log("like_refused", code, attempt);
+        const bool retryable = code == -460 || code == 460 || code == 405;
+        if (!retryable || attempt == 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(attempt == 0 ? 700 : 2800));
+    }
+    if (ok) { diag::log("like_ok", code); return; }
+    if (code != 0 && code != 200) {
+        throw std::runtime_error("网易云拒绝收藏操作(code=" + std::to_string(code) +
+                                 (message.empty() ? std::string() : "): " + message));
+    }
+    throw std::runtime_error(message.empty() ? "收藏操作未确认" : message);
 }
 
 // A3: one request to /api/user/playlist yields both created (owned) and saved (subscribed/other)
@@ -985,11 +1053,11 @@ Playlist NeteaseMusicProvider::createPlaylist(const std::string& title) const {
     auto s = state_->snapshot();
     requireLogin(s);
     state_->invalidatePlaylistCache();
-    auto name = netease::trim(title);
+    auto name = text::trim(title);
     if (name.empty() || name.size() > 240) throw std::runtime_error("歌单名称无效");
     std::scoped_lock lock(state_->writeMutex);
     auto root = weapiPost(*state_, s, "/weapi/playlist/create",
-        "{\"name\":" + jsonStr(name) + ",\"privacy\":0,\"type\":\"NORMAL\",\"csrf_token\":" + jsonStr(csrfToken(s)) + "}");
+        "{\"name\":" + jsonString(name) + ",\"privacy\":0,\"type\":\"NORMAL\",\"csrf_token\":" + jsonString(csrfToken(s)) + "}");
     auto code = netease::getInt(root, {L"code"}, 0);
     if (code != 200) {
         auto msg = netease::getString(root, {L"message", L"msg"});
@@ -1008,11 +1076,11 @@ void NeteaseMusicProvider::renamePlaylist(const Playlist& playlist, const std::s
     requireLogin(s);
     state_->invalidatePlaylistCache();
     if (!playlist.owned || !validNumericId(playlist.id)) throw std::runtime_error("只能编辑自己创建的歌单");
-    auto name = netease::trim(title);
+    auto name = text::trim(title);
     if (name.empty() || name.size() > 240) throw std::runtime_error("歌单名称无效");
     std::scoped_lock lock(state_->writeMutex);
     auto root = weapiPost(*state_, s, "/weapi/playlist/update/name",
-        "{\"id\":" + playlist.id + ",\"name\":" + jsonStr(name) + ",\"csrf_token\":" + jsonStr(csrfToken(s)) + "}");
+        "{\"id\":" + playlist.id + ",\"name\":" + jsonString(name) + ",\"csrf_token\":" + jsonString(csrfToken(s)) + "}");
     if (netease::getInt(root, {L"code"}, 200) != 200) throw std::runtime_error("重命名歌单未确认");
 }
 
@@ -1024,7 +1092,7 @@ void NeteaseMusicProvider::deletePlaylist(const Playlist& playlist) const {
     if (!playlist.owned || !validNumericId(playlist.id)) throw std::runtime_error("只能删除自己创建的歌单");
     std::scoped_lock lock(state_->writeMutex);
     auto root = weapiPost(*state_, s, "/weapi/playlist/remove",
-        "{\"ids\":\"[" + playlist.id + "]\",\"csrf_token\":" + jsonStr(csrfToken(s)) + "}");
+        "{\"ids\":\"[" + playlist.id + "]\",\"csrf_token\":" + jsonString(csrfToken(s)) + "}");
     if (netease::getInt(root, {L"code"}, 200) != 200) throw std::runtime_error("删除歌单未确认");
 }
 
@@ -1050,8 +1118,8 @@ void NeteaseMusicProvider::addToPlaylist(const Playlist& playlist, const std::ve
     }
     trackIds += "]";
     auto root = weapiPost(*state_, s, "/weapi/playlist/manipulate/tracks",
-        "{\"op\":\"add\",\"pid\":" + playlist.id + ",\"trackIds\":" + jsonStr(trackIds) +
-        ",\"imme\":\"true\",\"csrf_token\":" + jsonStr(csrfToken(s)) + "}");
+        "{\"op\":\"add\",\"pid\":" + playlist.id + ",\"trackIds\":" + jsonString(trackIds) +
+        ",\"imme\":\"true\",\"csrf_token\":" + jsonString(csrfToken(s)) + "}");
     if (netease::getInt(root, {L"code"}, 200) != 200) throw std::runtime_error("添加歌曲未确认");
 }
 
@@ -1077,8 +1145,8 @@ void NeteaseMusicProvider::removeFromPlaylist(const Playlist& playlist, const st
     }
     trackIds += "]";
     auto root = weapiPost(*state_, s, "/weapi/playlist/manipulate/tracks",
-        "{\"op\":\"del\",\"pid\":" + playlist.id + ",\"trackIds\":" + jsonStr(trackIds) +
-        ",\"imme\":\"true\",\"csrf_token\":" + jsonStr(csrfToken(s)) + "}");
+        "{\"op\":\"del\",\"pid\":" + playlist.id + ",\"trackIds\":" + jsonString(trackIds) +
+        ",\"imme\":\"true\",\"csrf_token\":" + jsonString(csrfToken(s)) + "}");
     if (netease::getInt(root, {L"code"}, 200) != 200) throw std::runtime_error("移除歌曲未确认");
 }
 
@@ -1090,7 +1158,7 @@ void NeteaseMusicProvider::unfavoritePlaylist(const Playlist& playlist) const {
     if (!validNumericId(playlist.id)) throw std::runtime_error("歌单标识无效");
     std::scoped_lock lock(state_->writeMutex);
     auto root = weapiPost(*state_, s, "/weapi/playlist/unsubscribe",
-        "{\"id\":" + playlist.id + ",\"csrf_token\":" + jsonStr(csrfToken(s)) + "}");
+        "{\"id\":" + playlist.id + ",\"csrf_token\":" + jsonString(csrfToken(s)) + "}");
     if (netease::getInt(root, {L"code"}, 200) != 200) throw std::runtime_error("取消收藏未确认");
 }
 
@@ -1134,18 +1202,36 @@ PlaybackStream NeteaseMusicProvider::playStream(const Track& track, std::string_
     int start = 0;
     for (int i = 0; i < 4; ++i) if (tiers[i].key == preferred) { start = i; break; }
     for (int i = start; i >= 0; --i) order.push_back(tiers[i]);
+    bool sawUnavailable = false;
+    bool sawServerError = false;
     for (auto& t : order) {
-        if (state_->stop.load()) throw std::runtime_error("请求已取消");
-        auto root = apiJson(*state_, s, "/api/song/enhance/player/url?id=" + urlEncode(track.id) + "&ids=%5B" +
-                                            urlEncode(track.id) + "%5D&br=" + std::to_string(t.br) + "&encodeType=mp3");
-        if (netease::getInt(root, {L"code"}, 200) != 200) continue;
+        if (state_->stop.load()) throw PlaybackError(PlaybackErrorKind::UnknownError, "请求已取消");
+        Json root;
+        try {
+            root = apiJson(*state_, s, "/api/song/enhance/player/url?id=" + urlEncode(track.id) + "&ids=%5B" +
+                                                urlEncode(track.id) + "%5D&br=" + std::to_string(t.br) + "&encodeType=mp3");
+        } catch (const std::exception& e) {
+            const std::string msg = e.what();
+            const bool serverSide = msg.find("HTTP ") != std::string::npos;
+            throw PlaybackError(serverSide ? PlaybackErrorKind::ServerError : PlaybackErrorKind::NetworkError, msg);
+        }
+        if (netease::getInt(root, {L"code"}, 200) != 200) { sawServerError = true; continue; }
         auto data = netease::array(root, L"data");
         if (!data || data.Size() == 0) continue;
         auto v = data.GetAt(0);
         if (v.ValueType() != JsonValueType::Object) continue;
         auto obj = (v.GetObject)();
         auto url = normalizeUrl(netease::getString(obj, {L"url"}));
-        if (url.empty()) continue;
+        if (url.empty()) {
+            const auto dataCode = int(netease::getInt(obj, {L"code"}, 0));
+            const auto fee = netease::getInt(obj, {L"fee"}, -1);
+            const auto payed = netease::getInt(obj, {L"payed"}, -1);
+            const auto kind = netease_fixture::classifyPlaybackData(dataCode, fee, payed, false);
+            if (kind == PlaybackErrorKind::VipRestricted)
+                throw PlaybackError(kind, kPlaybackVipRestrictedMessage);
+            sawUnavailable = true;
+            continue;
+        }
         auto actualBr = netease::getInt(obj, {L"br"}, 0);
         std::string quality;
         if (actualBr >= 900000) quality = "hires";
@@ -1157,7 +1243,10 @@ PlaybackStream NeteaseMusicProvider::playStream(const Track& track, std::string_
         // Keep the delivered bitrate label as reported by the server (honest), not the requested tier.
         return PlaybackStream{url, quality};
     }
-    throw std::runtime_error("当前账号没有为这首歌提供可用的播放地址");
+    if (sawUnavailable)
+        throw PlaybackError(PlaybackErrorKind::ResourceUnavailable, "当前账号没有为这首歌提供可用的播放地址");
+    throw PlaybackError(sawServerError ? PlaybackErrorKind::ServerError : PlaybackErrorKind::UnknownError,
+                        "当前账号没有为这首歌提供可用的播放地址");
 }
 
 std::string NeteaseMusicProvider::lyric(const Track& track) const {
@@ -1174,7 +1263,151 @@ std::string NeteaseMusicProvider::lyric(const Track& track) const {
     return text;
 }
 
+listensync::AccountSession NeteaseMusicProvider::listenAccountSession() const {
+    auto s = state_->snapshot();
+    listensync::AccountSession out;
+    if (!s.loggedIn || s.cookies.get("MUSIC_U").empty() || s.profile.id.empty()) return out;
+    out.accountId = s.profile.id;
+    out.cookieHeader = s.cookies.header();
+    return out;
+}
+
+listensync::ServerData NeteaseMusicProvider::listenServerData() const {
+    listensync::ServerData out;
+    Apartment apartment;
+    auto s = state_->snapshot();
+    if (!s.loggedIn || s.cookies.get("MUSIC_U").empty()) {
+        out.loggedIn = false;
+        out.error = "登录后查看网易云服务端数据";
+        return out;
+    }
+    out.loggedIn = true;
+    const auto appendError = [&](const char* label) {
+        if (!out.error.empty()) out.error += "；";
+        out.error += label;
+    };
+    const auto codeOk = [](const Json& root) {
+        return netease::getInt(root, {L"code"}, 200) == 200;
+    };
+    const auto toServerSong = [](const Track& t, std::int64_t playTime, int playCount) {
+        listensync::ServerSong song;
+        song.songId = t.id; song.title = t.title; song.artist = t.artist; song.album = t.album;
+        song.cover = t.cover; song.playTime = playTime; song.playCount = playCount;
+        return song;
+    };
+    // 1) 最近播放（/api/play-record/song/list）
+    try {
+        auto root = weapiPost(*state_, s, "/weapi/play-record/song/list", "{\"limit\":100}", 16u << 20);
+        if (!codeOk(root)) throw std::runtime_error("recent code");
+        auto data = netease::child(root, L"data");
+        out.recentTotal = int(netease::getInt(data, {L"total"}));
+        auto list = netease::array(data, L"list");
+        if (list) {
+            const std::uint32_t n = std::min<std::uint32_t>(30, list.Size());
+            for (std::uint32_t i = 0; i < n; ++i) {
+                auto item = list.GetObjectAt(i);
+                auto obj = netease::child(item, L"data");
+                if (!obj) continue;
+                auto t = parseTrackObject(obj);
+                if (t.id.empty()) continue;
+                out.recent.push_back(toServerSong(t, netease::getInt(item, {L"playTime"}), 0));
+            }
+        }
+        out.recentOk = true;
+    } catch (...) { appendError("最近播放读取失败"); }
+    // 2) 最近一周听歌排行（/api/v1/play/record?uid=&type=1）
+    try {
+        auto root = apiJson(*state_, s, "/api/v1/play/record?uid=" + urlEncode(s.profile.id) + "&type=1", 16u << 20);
+        if (!codeOk(root)) throw std::runtime_error("record code");
+        auto week = netease::array(root, L"weekData");
+        if (week) {
+            const std::uint32_t n = std::min<std::uint32_t>(20, week.Size());
+            for (std::uint32_t i = 0; i < n; ++i) {
+                auto item = week.GetObjectAt(i);
+                auto song = netease::child(item, L"song");
+                if (!song) continue;
+                auto t = parseTrackObject(song);
+                if (t.id.empty()) continue;
+                out.weekRanking.push_back(toServerSong(t, 0, int(netease::getInt(item, {L"playCount"}))));
+            }
+        }
+        out.weekRankOk = true;
+    } catch (...) { appendError("听歌排行读取失败"); }
+    // 3) 今日收听歌曲（/api/content/activity/listen/data/today/song/play/rank）
+    try {
+        auto root = weapiPost(*state_, s, "/weapi/content/activity/listen/data/today/song/play/rank", "{}", 8u << 20);
+        if (!codeOk(root)) throw std::runtime_error("today code");
+        auto data = netease::child(root, L"data");
+        auto items = netease::array(data, L"songDTOs");
+        if (items) {
+            const std::uint32_t n = std::min<std::uint32_t>(30, items.Size());
+            for (std::uint32_t i = 0; i < n; ++i) {
+                auto item = items.GetObjectAt(i);
+                listensync::ServerSong song;
+                song.songId = std::to_string(netease::getInt(item, {L"songId"}));
+                song.title = netease::getString(item, {L"songName"});
+                song.cover = netease::getString(item, {L"picUrl"});
+                song.playTime = netease::getInt(item, {L"lastPlayTime"});
+                auto artists = netease::array(item, L"artists");
+                if (artists) {
+                    for (std::uint32_t k = 0; k < artists.Size(); ++k) {
+                        auto artist = artists.GetObjectAt(k);
+                        const auto name = netease::getString(artist, {L"artistName"});
+                        if (name.empty()) continue;
+                        if (!song.artist.empty()) song.artist += " / ";
+                        song.artist += name;
+                    }
+                }
+                if (!song.title.empty()) out.todaySongs.push_back(std::move(song));
+            }
+        }
+        out.todayOk = true;
+    } catch (...) { appendError("今日收听读取失败"); }
+    // 4) 本周/本月实时收听时长（分钟；realtime/report）
+    const auto fetchRealtime = [&](const char* type, bool& okFlag, std::int64_t& minutes, int& days) {
+        try {
+            auto root = weapiPost(*state_, s, "/weapi/content/activity/listen/data/realtime/report",
+                                  std::string("{\"type\":\"") + type + "\"}", 8u << 20);
+            if (!codeOk(root)) throw std::runtime_error("realtime code");
+            auto data = netease::child(root, L"data");
+            auto block = netease::child(data, L"listenTimeDistributionBlock");
+            minutes = netease::getInt(block, {L"playDuration"});
+            days = int(netease::getInt(block, {L"listenDays"}));
+            okFlag = true;
+        } catch (...) {
+            appendError(std::string(type) == "week" ? "本周听歌时长读取失败" : "本月听歌时长读取失败");
+        }
+    };
+    bool weekOk = false, monthOk = false, totalOk = false;
+    int monthDays = 0;
+    fetchRealtime("week", weekOk, out.weekMinutes, out.weekListenDays);
+    fetchRealtime("month", monthOk, out.monthMinutes, monthDays);
+    // 5) 累计听歌时长（秒；listen/data/total）
+    try {
+        auto root = weapiPost(*state_, s, "/weapi/content/activity/listen/data/total", "{}", 8u << 20);
+        if (!codeOk(root)) throw std::runtime_error("total code");
+        auto data = netease::child(root, L"data");
+        out.totalDurationSeconds = netease::getInt(data, {L"totalDuration"});
+        totalOk = true;
+    } catch (...) { appendError("累计听歌时长读取失败"); }
+    out.ok = out.recentOk || out.weekRankOk || out.todayOk || weekOk || monthOk || totalOk;
+    diag::log("listen_server", out.ok ? 1 : 0, out.recent.size() + out.weekRanking.size() + out.todaySongs.size(),
+              0);
+    return out;
+}
+
 // ---------------- Fixture tests ----------------
+
+PlaybackErrorKind netease_fixture::classifyPlaybackData(int dataCode, long long fee, long long payed, bool hasUrl) {
+    if (hasUrl) return PlaybackErrorKind::None;
+    // Verified against /api/song/enhance/player/url response for a VIP-only song
+    // on a non-member session: outer code=200, data[0] code=-110, fee=1, payed=0, url empty.
+    if (dataCode == -110 && fee == 1 && (payed == 0 || payed < 0))
+        return PlaybackErrorKind::VipRestricted;
+    if (dataCode == 404 || dataCode == -110 || dataCode == 200 || dataCode == 0)
+        return PlaybackErrorKind::ResourceUnavailable;
+    return PlaybackErrorKind::UnknownError;
+}
 
 bool netease_fixture::run() {
     try {
@@ -1225,6 +1458,14 @@ bool netease_fixture::run() {
         // Top-left finder: 7x7 pattern with dark border, light ring, dark 3x3 center (offset by quiet zone 4).
         auto qat = [&](int x, int y) { return qm[size_t(y) * qsize + x] != 0; };
         if (!qat(4, 4) || qat(5, 5) || !qat(6, 6) || !qat(7, 7) || !qat(10, 4)) return false;
+        // Playback error classification: only explicit VIP structure counts as VIP restriction.
+        if (netease_fixture::classifyPlaybackData(-110, 1, 0, false) != PlaybackErrorKind::VipRestricted) return false;
+        if (netease_fixture::classifyPlaybackData(-110, 1, 1, false) == PlaybackErrorKind::VipRestricted) return false;
+        if (netease_fixture::classifyPlaybackData(-110, 8, 0, false) == PlaybackErrorKind::VipRestricted) return false;
+        if (netease_fixture::classifyPlaybackData(404, 0, 0, false) == PlaybackErrorKind::VipRestricted) return false;
+        if (netease_fixture::classifyPlaybackData(200, 8, 0, false) == PlaybackErrorKind::VipRestricted) return false;
+        if (netease_fixture::classifyPlaybackData(200, 1, 0, true) != PlaybackErrorKind::None) return false;
+        if (netease_fixture::classifyPlaybackData(-110, 1, 0, true) != PlaybackErrorKind::None) return false;
         return true;
     } catch (...) {
         return false;

@@ -3,8 +3,10 @@
 // 领域模型、登录态与协议细节由具体 Provider 实现；UI 只消费 ViewState/ViewAction，
 // App 只依赖本接口，不依赖任何具体音乐服务。
 #include "music_quality.hpp"
+#include "listen_sync.hpp"
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,6 +21,25 @@ struct Track {
     double gainDb = 0, peak = 0; // optional loudness; neutral when absent
     std::string albumMid, artistMid; // provider identifiers for album/artist detail links
     std::string localPath; // 非空 = 本地音乐文件（UTF-8 路径）；为空 = 在线曲目
+};
+inline constexpr const char* kPlaybackVipRestrictedMessage = "VIP歌曲，非会员无法播放";
+enum class PlaybackErrorKind {
+    None,
+    VipRestricted,
+    NetworkError,
+    ServerError,
+    ResourceUnavailable,
+    UnknownError
+};
+// Structured playback-address failure; callers must not infer VIP restriction
+// from arbitrary transport/server error text.
+class PlaybackError : public std::runtime_error {
+public:
+    PlaybackError(PlaybackErrorKind kind, const std::string& message)
+        : std::runtime_error(message), kind_(kind) {}
+    PlaybackErrorKind kind() const noexcept { return kind_; }
+private:
+    PlaybackErrorKind kind_;
 };
 struct Playlist {
     std::string id, title, cover, creator, description;
@@ -100,6 +121,12 @@ public:
     virtual PlaybackStream playStream(const Track& track, std::string_view preferred = "exhigh") const = 0;
     virtual std::string playUrl(const Track& track) const = 0;
     virtual std::string lyric(const Track& track) const = 0;
+    // Server-side listening history/statistics snapshot (read-only; distinct
+    // from local ListenSync aggregates). Implementations may return {}.
+    virtual listensync::ServerData listenServerData() const { return {}; }
+    // In-memory session snapshot for scrobble_v1 uploads (cookie header + account id).
+    // Never logged or persisted by callers.
+    virtual listensync::AccountSession listenAccountSession() const { return {}; }
 
 protected:
     IMusicProvider() = default;

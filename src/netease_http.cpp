@@ -10,11 +10,34 @@
 #pragma comment(lib, "winhttp.lib")
 
 namespace music::netease {
+
+std::string safeDetail(std::string s) {
+    for (auto& c : s) if (static_cast<unsigned char>(c) < 0x20) c = ' ';
+    if (s.size() > 200) s.resize(200);
+    return s;
+}
+
+bool isTlsError(unsigned long err) {
+    switch (err) {
+    case ERROR_WINHTTP_SECURE_FAILURE:
+    case ERROR_WINHTTP_SECURE_CERT_DATE_INVALID:
+    case ERROR_WINHTTP_SECURE_CERT_CN_INVALID:
+    case ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE:
+    case ERROR_WINHTTP_SECURE_INVALID_CA:
+    case ERROR_WINHTTP_SECURE_INVALID_CERT:
+    case ERROR_WINHTTP_SECURE_CERT_REV_FAILED:
+    case ERROR_WINHTTP_SECURE_CERT_REVOKED:
+        return true;
+    default:
+        return false;
+    }
+}
+
 namespace {
 
 struct Handle {
     HINTERNET h = nullptr;
-    explicit Handle(HINTERNET v) : h(v) { if (!h) throw std::runtime_error("网络连接失败"); }
+    explicit Handle(HINTERNET v) : h(v) {}
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
     ~Handle() { if (h) WinHttpCloseHandle(h); }
@@ -59,7 +82,9 @@ ParsedUrl parseUrl(const std::string& raw) {
 
 } // namespace
 
-HttpResponse httpRequest(const std::atomic_bool& stop, const HttpRequest& req, size_t maxBody, int timeoutSeconds) {
+HttpResponse httpRequest(const std::atomic_bool& stop, const HttpRequest& req, size_t maxBody, int timeoutSeconds,
+                         unsigned long* win32Error) {
+    if (win32Error) *win32Error = 0;
     auto check = [&] { if (stop.load()) throw std::runtime_error("请求已取消"); };
     check();
     const auto started = std::chrono::steady_clock::now();
@@ -73,20 +98,44 @@ HttpResponse httpRequest(const std::atomic_bool& stop, const HttpRequest& req, s
     if (!tlsSession) {
         HINTERNET h = WinHttpOpen(L"NeteaseMusic/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-        if (!h) throw std::runtime_error("网络连接失败");
+        if (!h) {
+            if (win32Error) *win32Error = GetLastError();
+            throw std::runtime_error("网络连接失败");
+        }
         tlsSession = h;
     }
     HINTERNET session = tlsSession;
     const int t = std::clamp(timeoutSeconds, 1, 120) * 1000;
     Handle conn(WinHttpConnect(session, u.host.c_str(), u.port, 0));
+    if (!conn.h) {
+        if (win32Error) *win32Error = GetLastError();
+        throw std::runtime_error("网络连接失败");
+    }
     const bool post = req.method == "POST" || req.method == "PUT";
     Handle request(WinHttpOpenRequest(conn, post ? (req.method == "PUT" ? L"PUT" : L"POST") : L"GET",
                                       u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, u.tls ? WINHTTP_FLAG_SECURE : 0));
-    if (!WinHttpSetTimeouts(request, t, t, t, t)) throw std::runtime_error("无法设置网络超时");
+    if (!request.h) {
+        if (win32Error) *win32Error = GetLastError();
+        throw std::runtime_error("请求发送失败");
+    }
+    if (!WinHttpSetTimeouts(request, t, t, t, t)) {
+        if (win32Error) *win32Error = GetLastError();
+        throw std::runtime_error("无法设置网络超时");
+    }
+    // Opt-in to WinHTTP's automatic Content-Encoding decoding (Windows 8.1+).
+    // When enabled WinHTTP also manages the Accept-Encoding request header.
+    // Advertise/decode gzip only. WinHTTP's DEFLATE decoder expects raw DEFLATE,
+    // while many HTTP servers use zlib-wrapped "deflate"; avoiding deflate here
+    // keeps negotiation unambiguous.
+    DWORD decompression = WINHTTP_DECOMPRESSION_FLAG_GZIP;
+    const bool autoDecompress = WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION,
+                                                 &decompression, sizeof(decompression)) != FALSE;
     DWORD disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
-    if (!WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)))
+    if (!WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable))) {
+        if (win32Error) *win32Error = GetLastError();
         throw std::runtime_error("无法隔离请求会话");
+    }
     std::wstring headers;
     auto appendHeader = [&](const std::string& name, const std::string& value) {
         if (name.find_first_of("\r\n") != std::string::npos || value.find_first_of("\r\n") != std::string::npos)
@@ -104,15 +153,21 @@ HttpResponse httpRequest(const std::atomic_bool& stop, const HttpRequest& req, s
     check();
     const DWORD bodySize = post ? DWORD(req.body.size()) : 0;
     if (!WinHttpSendRequest(request, headers.empty() ? nullptr : headers.c_str(), DWORD(headers.size()),
-                            bodySize ? const_cast<char*>(req.body.data()) : nullptr, bodySize, bodySize, 0))
+                            bodySize ? const_cast<char*>(req.body.data()) : nullptr, bodySize, bodySize, 0)) {
+        if (win32Error) *win32Error = GetLastError();
         throw std::runtime_error("请求发送失败");
+    }
     check();
-    if (!WinHttpReceiveResponse(request, nullptr))
+    if (!WinHttpReceiveResponse(request, nullptr)) {
+        if (win32Error) *win32Error = GetLastError();
         throw std::runtime_error("网络连接失败");
+    }
     HttpResponse out;
     DWORD n = sizeof(out.status);
-    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &out.status, &n, nullptr))
+    if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &out.status, &n, nullptr)) {
+        if (win32Error) *win32Error = GetLastError();
         throw std::runtime_error("服务未返回状态");
+    }
     auto queryHeader = [&](DWORD key, DWORD* index = nullptr) -> std::string {
         DWORD len = 0, cursor = index ? *index : 0;
         WinHttpQueryHeaders(request, key, nullptr, nullptr, &len, index ? &cursor : nullptr);
@@ -127,6 +182,9 @@ HttpResponse httpRequest(const std::atomic_bool& stop, const HttpRequest& req, s
         return r;
     };
     out.location = queryHeader(WINHTTP_QUERY_LOCATION);
+    out.contentType = queryHeader(WINHTTP_QUERY_CONTENT_TYPE);
+    out.contentEncoding = queryHeader(WINHTTP_QUERY_CONTENT_ENCODING);
+    out.autoDecompress = autoDecompress;
     for (DWORD idx = 0; idx < 32; ++idx) {
         auto c = queryHeader(WINHTTP_QUERY_SET_COOKIE, &idx);
         if (c.empty()) break;
@@ -135,10 +193,15 @@ HttpResponse httpRequest(const std::atomic_bool& stop, const HttpRequest& req, s
     std::array<char, 16384> buffer{};
     while (true) {
         check();
-        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("请求超时");
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (win32Error) *win32Error = ERROR_WINHTTP_TIMEOUT;
+            throw std::runtime_error("请求超时");
+        }
         DWORD got = 0;
-        if (!WinHttpReadData(request, buffer.data(), DWORD(buffer.size()), &got))
+        if (!WinHttpReadData(request, buffer.data(), DWORD(buffer.size()), &got)) {
+            if (win32Error) *win32Error = GetLastError();
             throw std::runtime_error("网络连接中断");
+        }
         if (!got) break;
         if (out.body.size() + got > maxBody) throw std::runtime_error("服务响应过大");
         out.body.append(buffer.data(), got);

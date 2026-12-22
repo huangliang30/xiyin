@@ -1,4 +1,5 @@
 #include "netease_json.hpp"
+#include "text_util.hpp"
 #include <winrt/Windows.Foundation.Collections.h>
 #include <algorithm>
 #include <stdexcept>
@@ -6,6 +7,8 @@
 using namespace winrt::Windows::Data::Json;
 
 namespace music::netease {
+
+using text::trim;
 
 Json parseJson(std::string_view body) {
     try {
@@ -94,13 +97,6 @@ bool getBool(const Json& obj, const wchar_t* key, bool fallback) {
         if (v.ValueType() == JsonValueType::Number) return v.GetNumber() != 0;
     } catch (...) {}
     return fallback;
-}
-
-std::string trim(std::string_view s) {
-    auto start = s.find_first_not_of(" \t\r\n");
-    if (start == std::string_view::npos) return {};
-    auto end = s.find_last_not_of(" \t\r\n");
-    return std::string(s.substr(start, end - start + 1));
 }
 
 std::string joinArtists(const JsonArray& artists) {

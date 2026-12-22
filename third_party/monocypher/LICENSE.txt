@@ -1,0 +1,5 @@
+Monocypher 4.0.3 (tag ab2b16dd619ad5f6979a4fbe69cfa324a6fcc35f)
+Files: monocypher.c, monocypher.h (unmodified upstream source; version tag 4.0.3)
+License: dual-licensed under 2-clause BSD OR CC0-1.0 (SPDX: BSD-2-Clause OR CC0-1.0).
+Full license text and copyright notice are embedded at the top of monocypher.c.
+Upstream: https://github.com/LoupVaillant/Monocypher

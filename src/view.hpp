@@ -2,6 +2,7 @@
 #include <imgui.h>
 #include "glass_profile.hpp"
 #include "system_fonts.hpp"
+#include "listen_sync.hpp"
 #include <functional>
 #include <cstdint>
 #include <string>
@@ -43,6 +44,11 @@ struct ViewState {
     std::vector<ViewTrack> localTracks;
     bool localScanning=false;
     std::string localNotice;
+    listensync::Stats listenStats;
+    listensync::ServerData listenServer;
+    std::string listenUploadingId; // read-only snapshot of the session currently uploading
+    int listenChannel=0; // 0=scrobble_v1, 1=WebLog
+    LoadState listenServerState=LoadState::Idle;
     std::vector<ViewLyric> lyrics;
     std::string unsyncedLyrics;
     SearchState searchState=SearchState::Idle;
@@ -114,6 +120,10 @@ struct ViewState {
     std::function<float(float,float)> wallpaperLuma; // normalized viewport coordinates
     std::function<ImTextureID(int)> wallpaperPreview; // 16:9 crop, owned by host.
     bool customChrome = false, maximized = false, fullscreen = false;
+    bool fullscreenAutoHide = true;
+    int fullscreenIdleIndex = 2, fullscreenHideScope = 2, fullscreenHideAnimation = 0;
+    float fullscreenControlsOpacity = 1.f; // 0..1; fullscreen player chrome only
+    bool fullscreenControlsInteractive = true;
     int captionHover = -1, captionPressed = -1;
 
     // Rectangle callbacks are in logical units relative to the client area.
@@ -123,6 +133,7 @@ struct ViewState {
     std::function<void(bool)> blockCaptionDrag;
     std::function<void(float,float,float,float)> observeContentScroll; // Logical thumb center, position, range; optional fixture.
     std::function<void(bool)> updatePlayerChrome; // Expanded player owns its own controls.
+    std::function<void(bool)> overlayActive; // Panels/context menus/playlist dialogs are open.
     // Round 4: tells the host whether the lyrics/player page is actually on
     // screen so lyric/comment requests stay on demand (hidden background does
     // not pull lyrics unless desktop lyrics are enabled).

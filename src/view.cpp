@@ -53,7 +53,7 @@ struct Box {
     float end() const {return x+w;}
     float bottom() const {return y+h;}
 };
-enum class Page { Home, Picks, Liked, Results, Playlist, Discover, Settings, Radio, Purchases, Local };
+enum class Page { Home, Picks, Liked, Results, Playlist, Discover, Settings, Radio, Purchases, Local, ListenStats };
 enum class Panel { None, Account, Queue, Appearance };
 enum class PlaylistDialog { None, Create, Rename, Delete, AddTrack, RemoveTrack, Unfavorite };
 struct Local {
@@ -93,6 +93,7 @@ struct Local {
     double lastLanding=-100.;
     std::string query, submitted, lastTrack;
     std::string clippedLabel; // Transient scratch, reused by label() after AddText copies the glyphs.
+    std::string listenErrorSession;
     bool player=false, logged=false, editing=false, seekDrag=false;
     bool panelFocus=false, searchOpen=false, searchFocus=false;
     float searchSpread=0.f,searchHot=0.f;
@@ -379,6 +380,17 @@ struct Frame {
         d()->AddText(f,px,p,c,text.data(),text.data()+text.size());
     }
     void mid(float x,float y,std::string_view t,C c,ImFont* f=nullptr,float w=1e5f) const {label(x,y,t,c,f,w,.5f);}
+    float paragraphHeight(std::string_view text,ImFont* f,float maxW) const {
+        if(text.empty()||maxW<=0.f) return 0.f;
+        if(!f) f=body;
+        return f->CalcTextSizeA(f->FontSize,1e6f,maxW*scale,text.data(),text.data()+text.size()).y/scale;
+    }
+    void paragraph(float x,float yTop,std::string_view text,C c,ImFont* f,float maxW) const {
+        if(text.empty()||maxW<=0.f) return;
+        if(!f) f=body;
+        const C color=readableInk(x+maxW*.5f,yTop+f->FontSize/scale*.5f,c,maxW);
+        d()->AddText(f,f->FontSize,v(x,yTop),color,text.data(),text.data()+text.size(),maxW*scale);
+    }
     void icon(Icon glyph,float x,float y,float sidePx,C c) const {caesarui::DrawIcon(d(),glyph,v(x,y),sidePx*scale,readableInk(x,y,c));}
     void play(float x,float y,float r,C c,bool pause=false) const {
         if(pause) { for(float dx:{-.55f,.15f}) box({x+dx*r,y-.73f*r,.4f*r,1.46f*r},c,1.2f); }
@@ -612,11 +624,12 @@ struct Frame {
         const char* titleText=own?"我的歌单":"收藏的歌单";
         const bool condensed=opacity<.25f;
         const float w=side-2*pad;
-        Box heading{pad,head-15,(own&&!condensed)?w-58.f:w,30};
+        const bool ownExpanded=own&&!condensed;
+        Box heading{pad,head-15,ownExpanded?w-58.f:w,30};
         auto toggle=hit("group",heading,condensed?titleText:nullptr);
         if(toggle.clicked)folded=!folded;
         if(toggle.hover>0)box(heading,alpha(ink,.054f*toggle.hover),10);
-        if(own&&!condensed){
+        if(ownExpanded){
             const Box add{side-58,head-13,26,26};
             auto create=hit("create-playlist",add,"新建歌单",!s.playlistWriting);
             if(create.hover>.01f)box(add,alpha(ink,.08f*create.hover),7);
@@ -625,8 +638,16 @@ struct Frame {
         }
         if(own&&condensed&&ImGui::IsItemHovered()&&ImGui::IsMouseClicked(ImGuiMouseButton_Right))
             openPlaylistDialog(PlaylistDialog::Create);
+        bool arrowOver=toggle.over;
+        if(ownExpanded){
+            const Box fold{side-32,head-15,20,30};
+            auto foldHit=hit("fold",fold,"展开或收起我的歌单");
+            if(foldHit.clicked)folded=!folded;
+            if(foldHit.hover>0)box(fold,alpha(ink,.06f*foldHit.hover),8);
+            arrowOver=arrowOver||foldHit.over;
+        }
         const float cx=condensed?34:side-28;
-        const C c=readableInk(cx,head,toggle.over?ink:faint);
+        const C c=readableInk(cx,head,arrowOver?ink:faint);
         if(!condensed)label(24,head,titleText,alpha(toggle.over?ink:faint,opacity),body,side-65);
         if(folded) {
             stroke(cx-2,head-4,cx+2,head,c,1.45f);stroke(cx+2,head,cx-2,head+4,c,1.45f);
@@ -978,6 +999,325 @@ struct Frame {
             ImGui::SetCursorScreenPos(v(x,y+168));ImGui::Dummy({1,1});
         } else rows(songs,"local",x-7,y,w+14);
     }
+    void listenStatsContent(float x,float y,float w) {
+        const auto& st=s.listenStats;
+        const auto& sv=s.listenServer;
+        auto fmtDuration=[](double sec) {
+            const long long total=std::max(0LL,std::llround(sec));
+            const long long h=total/3600,m=(total%3600)/60,ss=total%60;
+            char buf[48];
+            if(h>0)std::snprintf(buf,sizeof(buf),"%lld:%02lld:%02lld",h,m,ss);
+            else std::snprintf(buf,sizeof(buf),"%lld:%02lld",m,ss);
+            return std::string(buf);
+        };
+        auto fmtDateTime=[](std::int64_t epoch) {
+            std::time_t t=static_cast<std::time_t>(epoch);std::tm lt{};localtime_s(&lt,&t);
+            char buf[32];std::snprintf(buf,sizeof(buf),"%02d-%02d %02d:%02d",lt.tm_mon+1,lt.tm_mday,lt.tm_hour,lt.tm_min);
+            return std::string(buf);
+        };
+        auto shortDate=[](const std::string& date) {
+            return date.size()>=10?date.substr(5):date;
+        };
+        auto stateText=[](listensync::SyncState state)->const char* {
+            switch(state){
+                case listensync::SyncState::LocalRecorded:return "本地已记录";
+                case listensync::SyncState::UploadPending:return "等待上传";
+                case listensync::SyncState::UploadAccepted:return "上传已接受";
+                case listensync::SyncState::ServerVerified:return "已核对入账";
+                case listensync::SyncState::UploadFailed:return "上传失败";
+            }
+            return "本地已记录";
+        };
+        auto humanError=[&](const listensync::PlaySession& r)->std::string {
+            if(r.deliveryUnknown)return "上传结果未知，系统不会盲目重试";
+            if(r.lastErrorClass=="auth")return "登录状态失效，需要重新登录";
+            if(r.lastErrorClass=="risk_control")return "服务端风控或频率限制";
+            if(r.lastErrorClass=="network")return "网络连接异常";
+            if(r.lastErrorClass=="tls")return "安全连接失败";
+            if(r.lastErrorClass=="server_rejected")return "服务端未接受本次上传";
+            if(r.lastErrorClass=="protocol"||r.lastErrorClass=="crypto"||r.lastErrorClass=="compression"||r.lastErrorClass=="multipart")return "上传数据编码异常";
+            return "上传任务异常";
+        };
+        auto observe=[&](const std::string& text){if(s.observeGlyph&&!text.empty())s.observeGlyph(text);};
+        auto badgeWidth=[&](const char* text,bool spinner) {
+            return std::clamp(width(text,body)+24.f+(spinner?12.f:0.f),70.f,140.f);
+        };
+        auto drawBadge=[&](float bx,float by,float bw,const char* text,C fg,C bg,bool spinner=false) {
+            Box b{bx,by,bw,22};
+            box(b,bg,11);
+            if(spinner){
+                if(!caesarui::ReducedMotion()){
+                    const float phase=float(ImGui::GetTime())*6.f;
+                    d()->PathArcTo(v(bx+12,by+11),4.5f*scale,phase,phase+pi*1.44f,12);
+                    d()->PathStroke(fg,0,1.5f*scale);
+                }else disc(bx+12,by+11,2.2f,fg);
+            }
+            label(bx+bw*.5f+(spinner?5.f:0.f),by+11,text,fg,body,bw-14-(spinner?10.f:0.f),.5f,false);
+        };
+        auto drawMetricCard=[&](Box b,const std::string& heading,const std::string& value,const std::string& sub,bool serverTint) {
+            const bool glass=refract(b,15,GlassRole::Home,1.f);
+            if(glass){
+                clearVeil(b,15,.65f);
+                if(serverTint)box(b,alpha(accent,.035f),15);
+            }else{
+                const C face=serverTint?mix(surface,accent,.045f):mix(surface,ink,.02f);
+                box(b,face,15);edge(b,alpha(ink,.08f),15);
+            }
+            observe(heading);observe(value);observe(sub);
+            label(b.x+16,b.y+24,heading,muted,body,b.w-32);
+            label(b.x+16,b.y+55,value,ink,title,b.w-32);
+            label(b.x+16,b.y+81,sub,faint,body,b.w-32);
+        };
+
+        const float topW=std::max(140.f,w-150.f);
+        label(x,y+24,"听歌统计",ink,w<440.f?medium:title,topW);
+        label(x,y+56,"本地统计仅保存在本机；服务端数据来自网易云账号",muted,body,topW);
+        if(cta("listen-refresh",{x+w-132,y+10,132,38},"刷新服务端",false))emit("listen-stats-refresh");
+        y+=86.f;
+
+        // A. Local overview
+        label(x,y,"听歌概览",ink,medium,w);
+        y+=24.f;
+        const float gap=12.f;
+        const int cols=w>=760.f?4:2;
+        const float cw=std::max(1.f,(w-gap*(cols-1))/cols);
+        const float ch=96.f;
+        const std::string localTitles[4]={"今日播放次数","今日有效播放次数","今日听歌时长","本周听歌时长"};
+        const std::string localValues[4]={std::to_string(st.todayPlayedSongs),std::to_string(st.todayValidPlays),fmtDuration(st.todaySeconds),fmtDuration(st.weekSeconds)};
+        const std::string localSubs[4]={"首 · 本地","次 · 本地","本地统计","本周一至今"};
+        for(int i=0;i<4;++i){
+            Box b{x+(i%cols)*(cw+gap),y+(i/cols)*(ch+gap),cw,ch};
+            drawMetricCard(b,localTitles[i],localValues[i],localSubs[i],false);
+        }
+        y+=((4+cols-1)/cols)*(ch+gap);
+        std::string syncLine="待上传 "+std::to_string(st.pendingCount)+" · 已接受待核对 "+std::to_string(st.acceptedUnverifiedCount)+
+            " · 上传失败 "+std::to_string(st.failedCount);
+        if(st.lastAcceptedAt>0)syncLine+=" · 最近接受 "+fmtDateTime(st.lastAcceptedAt);
+        if(st.lastVerifiedAt>0)syncLine+=" · 最近核对 "+fmtDateTime(st.lastVerifiedAt);
+        observe(syncLine);
+        label(x,y+2,syncLine,muted,body,w);
+        y+=28.f;
+
+        // B. Server statistics
+        label(x,y+18,"网易云服务端",ink,medium,w-170.f);
+        {
+            const std::string tag="账号数据";
+            const float tagW=std::min(92.f,width(tag,body)+22.f);
+            const float tagX=x+std::min(w-110.f,width("网易云服务端",medium)+12.f);
+            Box tb{tagX,y+6,tagW,22};
+            box(tb,alpha(accent,.10f),11);
+            label(tb.midX(),tb.midY(),tag,accent,body,tagW-8,.5f,false);
+        }
+        y+=30.f;
+        if(!s.signedIn){
+            mid(x+w*.5f,y+22,"登录网易云账号后可读取服务端听歌数据",muted,body,w);
+            y+=54.f;
+        }else if(s.listenServerState==LoadState::Loading||s.listenServerState==LoadState::Idle){
+            const bool loading=s.listenServerState==LoadState::Loading;
+            if(loading)musicMark(x+12,y+18,16,accent,true);
+            const std::string msg=loading?"正在读取网易云数据…":"打开本页或点击刷新读取网易云数据";
+            observe(msg);
+            label(x+(loading?30.f:0.f),y+18,msg,muted,body,w-(loading?30.f:0.f));
+            y+=48.f;
+        }else if(s.listenServerState==LoadState::Failed){
+            label(x,y+12,"服务端数据读取失败",ink,body,w);
+            if(!sv.error.empty()){
+                observe(sv.error);
+                const float h=paragraphHeight(sv.error,body,w);
+                paragraph(x,y+28,sv.error,muted,body,w);
+                y+=28+h+10;
+            }else y+=44.f;
+        }else{
+            const int scols=w>=900.f?5:(w>=560.f?3:2);
+            const float sg=10.f,sw=std::max(1.f,(w-sg*(scols-1))/scols),sh=96.f;
+            const std::string sTitles[5]={"本周听歌时长","本月听歌时长","累计听歌时长","最近播放","本周排行歌曲"};
+            const std::string sValues[5]={fmtDuration(double(sv.weekMinutes)*60.0),fmtDuration(double(sv.monthMinutes)*60.0),fmtDuration(double(sv.totalDurationSeconds)),std::to_string(sv.recentTotal),std::to_string(sv.weekRanking.size())};
+            const std::string sSubs[5]={std::to_string(sv.weekListenDays)+" 天","服务端统计","服务端累计","条","首 · 本周榜单"};
+            for(int i=0;i<5;++i){
+                Box b{x+(i%scols)*(sw+sg),y+(i/scols)*(sh+sg),sw,sh};
+                drawMetricCard(b,sTitles[i],sValues[i],sSubs[i],true);
+            }
+            y+=((5+scols-1)/scols)*(sh+sg);
+            if(!sv.error.empty()){
+                observe(sv.error);
+                const std::string note="部分服务端数据读取失败："+sv.error;
+                const float h=paragraphHeight(note,body,w);
+                paragraph(x,y,note,muted,body,w);
+                y+=h+8;
+            }
+        }
+
+        // C. Recent listening sessions
+        label(x,y,"最近听歌记录",ink,medium,w-110.f);
+        label(x+w,y,"共 "+std::to_string(st.recentSessions.size())+" 条",faint,body,100,1);
+        y+=26.f;
+        if(st.recentSessions.empty()){
+            mid(x+w*.5f,y+28,"还没有听歌记录",muted,body,w);
+            y+=64.f;
+        }else{
+            const bool wide=w>=720.f;
+            const float rowH=wide?88.f:108.f;
+            for(int i=0;i<int(st.recentSessions.size());++i){
+                const auto& r=st.recentSessions[i];
+                const bool failed=r.syncState==listensync::SyncState::UploadFailed;
+                const bool abnormal=r.recovered||r.clockAnomaly;
+                const bool hasDetail=failed||abnormal;
+                const bool expanded=hasDetail&&u.listenErrorSession==r.sessionId;
+                const bool uploading=s.listenUploadingId==r.sessionId&&r.syncState==listensync::SyncState::UploadPending;
+                const std::string title=r.title.empty()?"未知歌曲":r.title;
+                const std::string artist=r.artist.empty()?"未知歌手":r.artist;
+                const std::string when=fmtDateTime(r.startedAt);
+                const char* stText=uploading?"上传中":stateText(r.syncState);
+                C stFg=muted,stBg=alpha(muted,.10f);
+                if(uploading){stFg=accent;stBg=alpha(accent,.10f);}
+                else if(r.syncState==listensync::SyncState::UploadPending){stFg=mix(muted,accent,.35f);stBg=alpha(stFg,.10f);}
+                else if(r.syncState==listensync::SyncState::UploadAccepted){stFg=accent;stBg=alpha(accent,.11f);}
+                else if(r.syncState==listensync::SyncState::ServerVerified){
+                    stFg=s.dark?rgb(0x67c58f):rgb(0x2e8b5a);stBg=alpha(stFg,.12f);
+                }else if(r.syncState==listensync::SyncState::UploadFailed){
+                    stFg=s.dark?rgb(0xe08585):rgb(0xb94c4c);stBg=alpha(stFg,.10f);
+                }
+                const C abnormalFg=s.dark?rgb(0xd2b36a):rgb(0x9a7a2e);
+                const float detailW=hasDetail?48.f:0.f;
+                const float statusW=badgeWidth(stText,uploading);
+                const float abnormalW=abnormal?badgeWidth("记录异常",false):0.f;
+                const float rightBlockW=std::max(statusW,abnormal?abnormalW:0.f);
+                const float rightEdge=x+w-12.f;
+                const float statusX=rightEdge-detailW-8.f-rightBlockW;
+
+                ImGui::PushID(r.sessionId.c_str());
+                float leftX,leftW,midX=0.f,midW=0.f;
+                if(wide){
+                    midW=std::clamp(w*.24f,150.f,220.f);
+                    midX=statusX-16.f-midW;
+                    leftX=x+48.f;
+                    leftW=std::max(80.f,midX-leftX-12.f);
+                }else{
+                    leftX=x+44.f;
+                    leftW=std::max(70.f,statusX-leftX-12.f);
+                }
+                Box row{x,y,w,rowH};
+                auto rowHit=hit("listen-row",{x,y,w-detailW,rowH});
+                if(rowHit.clicked&&hasDetail)u.listenErrorSession=expanded?"":r.sessionId;
+                if(rowHit.hover>0)box(row,alpha(ink,rowHit.hover*.049f),11);
+                if(rowHit.over&&ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)&&
+                   (width(title,body)>leftW||width(artist+" · "+when,body)>leftW))
+                    ImGui::SetTooltip("%s\n%s · %s",title.c_str(),artist.c_str(),when.c_str());
+                label(x+14,y+(wide?rowH*.5f:22.f),std::to_string(i+1),faint,body,26,.5f,false);
+                if(wide){
+                    observe(title);observe(artist+" · "+when);
+                    label(leftX,y+30,title,ink,body,leftW);
+                    label(leftX,y+52,artist+" · "+when,muted,body,leftW);
+                    const std::string dur="实际 "+fmtDuration(r.actualListenSeconds)+" / 总时长 "+fmtDuration(r.durationSeconds);
+                    observe(dur);
+                    label(midX,y+30,dur,muted,body,midW-46);
+                    const std::string pct=std::to_string(int(std::llround(std::clamp(r.completionRatio,0.0,1.0)*100.0)))+"%";
+                    observe(pct);
+                    label(midX+midW,y+30,pct,ink,body,42,1);
+                    Box bar{midX,y+48,midW,4};
+                    box(bar,alpha(ink,.10f),2);
+                    const float fill=std::clamp(float(r.completionRatio),0.f,1.f);
+                    if(fill>0.f)box({midX,y+48,std::max(2.f,midW*fill),4},alpha(accent,.72f),2);
+                    drawBadge(statusX+(rightBlockW-statusW)*.5f,y+19,statusW,stText,stFg,stBg,uploading);
+                    if(abnormal)drawBadge(statusX+(rightBlockW-abnormalW)*.5f,y+46,abnormalW,"记录异常",abnormalFg,alpha(abnormalFg,.10f));
+                }else{
+                    observe(title);observe(artist+" · "+when);
+                    label(leftX,y+22,title,ink,body,leftW);
+                    label(leftX,y+44,artist+" · "+when,muted,body,leftW);
+                    const std::string dur="实际 "+fmtDuration(r.actualListenSeconds)+" / 总时长 "+fmtDuration(r.durationSeconds);
+                    const std::string pct=std::to_string(int(std::llround(std::clamp(r.completionRatio,0.0,1.0)*100.0)))+"%";
+                    observe(dur);observe(pct);
+                    label(leftX,y+68,dur,muted,body,w-44-48);
+                    label(x+w-12,y+68,pct,ink,body,42,1);
+                    Box bar{leftX,y+84,std::max(20.f,w-44-12),4};
+                    box(bar,alpha(ink,.10f),2);
+                    const float fill=std::clamp(float(r.completionRatio),0.f,1.f);
+                    if(fill>0.f)box({leftX,y+84,std::max(2.f,bar.w*fill),4},alpha(accent,.72f),2);
+                    drawBadge(statusX+(rightBlockW-statusW)*.5f,y+11,statusW,stText,stFg,stBg,uploading);
+                    if(abnormal)drawBadge(statusX+(rightBlockW-abnormalW)*.5f,y+38,abnormalW,"记录异常",abnormalFg,alpha(abnormalFg,.10f));
+                }
+                if(hasDetail){
+                    auto dh=hit("listen-detail",{x+w-44,y,44,rowH});
+                    if(dh.clicked)u.listenErrorSession=expanded?"":r.sessionId;
+                    if(dh.hover>0)box({x+w-44,y,44,rowH},alpha(ink,dh.hover*.055f),10);
+                    label(x+w-28,y+(wide?44.f:30.f),expanded?"收起":"详情",muted,body,40,.5f);
+                }
+                if(!expanded&&i+1<int(st.recentSessions.size()))
+                    stroke(x,y+rowH-1,x+w,y+rowH-1,alpha(ink,.05f),1);
+                y+=rowH;
+                if(expanded){
+                    const float panelX=x+48.f,panelW=w-48.f-12.f;
+                    const float innerX=panelX+16.f,innerW=std::max(80.f,panelW-32.f);
+                    const std::string human=humanError(r);
+                    const std::string tech=std::string("通道 ")+(r.uploadChannel==int(listensync::UploadChannel::Weblog)?"WebLog":"scrobble_v1")+
+                        " · 错误类型 "+(r.lastErrorClass.empty()?"未知":r.lastErrorClass)+
+                        (r.uploadHttpStatus>0?" · HTTP "+std::to_string(r.uploadHttpStatus):"")+
+                        (r.uploadServerCode>0?" · 服务端码 "+std::to_string(r.uploadServerCode):"");
+                    const std::string raw=r.lastError.empty()?"无底层错误文本":r.lastError;
+                    const std::string retry="重试次数 "+std::to_string(r.retryCount)+" · 最近尝试 "+(r.lastAttemptAt>0?fmtDateTime(r.lastAttemptAt):"—")+
+                        (r.deliveryUnknown?" · 结果未知":"");
+                    const bool canRetry=r.syncState==listensync::SyncState::UploadFailed&&!r.deliveryUnknown&&
+                        r.lastErrorClass!="auth"&&r.lastErrorClass!="risk_control"&&s.signedIn;
+                    const float hTech=paragraphHeight(tech,body,innerW);
+                    const float hRaw=paragraphHeight(raw,body,innerW);
+                    const float panelH=12.f+20.f+4.f+hTech+8.f+hRaw+8.f+20.f+(canRetry?8.f+32.f:0.f)+12.f;
+                    Box panel{panelX,y+4,panelW,panelH};
+                    box(panel,alpha(surface,.55f),11);edge(panel,alpha(ink,.07f),11);
+                    float py=panel.y+12.f;
+                    observe(human);label(innerX,py+10,human,ink,body,innerW);py+=20.f+4.f;
+                    observe(tech);paragraph(innerX,py,tech,muted,body,innerW);py+=hTech+8.f;
+                    observe(raw);paragraph(innerX,py,raw,faint,body,innerW);py+=hRaw+8.f;
+                    observe(retry);label(innerX,py+10,retry,muted,body,innerW);py+=20.f;
+                    if(canRetry){
+                        if(cta("listen-retry",{panel.x+panelW-12.f-112.f,panel.y+panelH-12.f-32.f,112.f,32.f},"重新上传",false))
+                            emit("listen-record-retry",r.sessionId);
+                    }
+                    y+=4.f+panelH+8.f;
+                }else y+=4.f;
+                ImGui::PopID();
+            }
+        }
+
+        // F. Daily statistics
+        label(x,y,"每日统计（最近 7 天）",ink,medium,w);
+        y+=26.f;
+        if(st.days.empty()){
+            label(x,y,"暂无每日统计",muted,body,w);
+            y+=28.f;
+        }else{
+            const float dateW=std::clamp(w*.14f,72.f,112.f);
+            const float statW=std::max(44.f,(w-dateW)/3.f);
+            label(x+6,y,"日期",faint,body,dateW);
+            label(x+dateW+statW*.5f,y,"播放",faint,body,statW,.5f);
+            label(x+dateW+statW*1.5f,y,"有效",faint,body,statW,.5f);
+            label(x+dateW+statW*2.5f,y,"时长",faint,body,statW,.5f);
+            y+=22.f;
+            for(size_t i=0;i<st.days.size();++i){
+                const auto& d=st.days[i];
+                const bool recent=i==0;
+                Box row{x,y,w,36};
+                if(recent)box(row,alpha(accent,.055f),10);
+                const std::string date=shortDate(d.date);
+                const std::string played=std::to_string(d.played)+" 首";
+                const std::string valid=std::to_string(d.valid)+" 次";
+                const std::string dur=fmtDuration(d.seconds);
+                observe(date);observe(played);observe(valid);observe(dur);
+                label(x+8,y+18,date,recent?ink:muted,body,dateW-8);
+                label(x+dateW+statW*.5f,y+18,played,ink,body,statW-4,.5f,false);
+                label(x+dateW+statW*1.5f,y+18,valid,ink,body,statW-4,.5f,false);
+                label(x+dateW+statW*2.5f,y+18,dur,muted,body,statW-4,.5f,false);
+                y+=36.f;
+            }
+            y+=6.f;
+        }
+
+        // Bottom safe gap; content() still appends its global bar-height spacer.
+        y+=18.f;
+        label(x,y,"说明：服务端数据按需读取；接口回执（200）不等于网易云已实际入账，请以服务端数据为准。",faint,body,w);
+        y+=24.f;
+        ImGui::SetCursorScreenPos(v(x,y));ImGui::Dummy({1,1});
+    }
+
     void playlistContent(float x,float y,float w) {
         const auto& p=s.selectedPlaylist;
         const bool loading=s.playlistState==LoadState::Loading||s.playlistState==LoadState::Idle;
@@ -1122,8 +1462,8 @@ struct Frame {
         ImGui::BeginChild("sidebar-library",{side*scale,navHeight*scale},0,smoothListFlags);
         smoothListScroll();
         const float offset=ImGui::GetScrollY()/scale;
-        const char* names[]={"首页","推荐歌曲","榜单与歌单","我的喜欢","私人漫游","本地音乐","搜索结果"};
-        constexpr Page nav[]={Page::Home,Page::Picks,Page::Discover,Page::Liked,Page::Radio,Page::Local,Page::Results};
+        const char* names[]={"首页","推荐歌曲","榜单与歌单","我的喜欢","私人漫游","本地音乐","听歌统计","搜索结果"};
+        constexpr Page nav[]={Page::Home,Page::Picks,Page::Discover,Page::Liked,Page::Radio,Page::Local,Page::ListenStats,Page::Results};
         const Page activePage=u.page!=Page::Playlist?u.page:discoveryDetail()?Page::Discover:
                               catalogDetail()?u.detailBack:Page::Playlist;
         const bool hasSearch=!u.submitted.empty()||activePage==Page::Results;
@@ -1133,10 +1473,9 @@ struct Frame {
         };
         float rows[IM_ARRAYSIZE(nav)]{};
         { float py=137.f; for(int i=0;i<IM_ARRAYSIZE(nav);++i){rows[i]=py;if(visibleNav(i))py+=39.f;} }
-        const float ownTop=rows[6]+(hasSearch?41.f:0.f);
+        const float ownTop=rows[7]+(hasSearch?41.f:0.f);
         auto extent=[](bool folded,size_t size){return 39.f+(folded?0.f:39.f*std::max(1,int(size)));};
         const float savedTop=ownTop+extent(u.ownFolded,s.ownPlaylists.size());
-        const float listEnd=savedTop+extent(u.savedFolded,s.savedPlaylists.size());
         float target=-1.f;
         for(int i=0;i<IM_ARRAYSIZE(nav);++i)if(visibleNav(i)&&nav[i]==activePage)target=rows[i];
         if(activePage==Page::Playlist&&!s.selectedPlaylist.id.empty()) {
@@ -1169,6 +1508,7 @@ struct Frame {
                 u.go(nav[i]);
                 if(nav[i]==Page::Discover)emit("discover-open");
                 if(nav[i]==Page::Radio){u.resetRadio=true;emit("personal-fm");}
+                if(nav[i]==Page::ListenStats)emit("listen-stats-open");
             }
             bool active=nav[i]==activePage;
             if(!active&&h.hover>0)box({pad,y-18,side-pad*2,36},alpha(ink,h.hover*.055f),12);
@@ -1186,6 +1526,7 @@ struct Frame {
                 }
             }
             if(nav[i]==Page::Local)icon(Icon::Album,x,y,20,readableInk(x,y,c));
+            if(nav[i]==Page::ListenStats)icon(Icon::Activity,x,y,20,readableInk(x,y,c));
             if(nav[i]==Page::Results){d()->AddCircle(v(x-2,y-2),6.3f*scale,c,24,1.65f*scale);stroke(x+2,y+2,x+7,y+7,c,1.7f);}
             if(opacity>.005f)label(56,y,names[i],alpha(active?accent:ink,opacity),body,side-76);
         }
@@ -1193,7 +1534,6 @@ struct Frame {
             playlistSection(s.ownPlaylists,s.ownPlaylistsState,true,u.ownFolded,ownTop-offset,opacity,pad);
             playlistSection(s.savedPlaylists,s.savedPlaylistsState,false,u.savedFolded,savedTop-offset,opacity,pad);
         }
-        ImGui::SetCursorScreenPos(v(0,(s.signedIn?listEnd-16.f:ownTop-22.f)-offset));
         ImGui::Dummy({1,1});
         fadeSince(0,libraryOpacity);
         ImGui::EndChild();
@@ -1539,7 +1879,8 @@ struct Frame {
         }else if(u.page==Page::Radio&&u.resetRadio){
             ImGui::SetNextWindowScroll({-1,0});u.resetRadio=false;
         }
-        ImGui::BeginChild("main-region",{(W-side-2)*scale,std::max(1.f,(H-start)*scale)},0,smoothListFlags);
+        const float regionHeight=std::max(1.f,u.page==Page::ListenStats?(H-start-bar):(H-start));
+        ImGui::BeginChild("main-region",{(W-side-2)*scale,regionHeight*scale},0,smoothListFlags);
         smoothListScroll();
         float y=(ImGui::GetCursorScreenPos().y-origin.y)/scale+(shortView?3.f:9.f)+(1-u.enter)*16;
         if(u.page==Page::Settings)settingsPage(x,y,w);
@@ -1630,6 +1971,8 @@ struct Frame {
             radioContent(x,y,w);
         } else if(u.page==Page::Local) {
             localContent(x,y,w);
+        } else if(u.page==Page::ListenStats) {
+            listenStatsContent(x,y,w);
         } else if(onPlaylist) {
             playlistContent(x,y,w);
         } else {
@@ -1650,7 +1993,8 @@ struct Frame {
         // Reserve room to scroll the final row above the overlay.
         const float end=ImGui::GetCursorScreenPos().y;
         ImGui::SetCursorScreenPos({v(x,0).x,end});
-        ImGui::Dummy({1,bar*scale});
+        if(u.page!=Page::ListenStats)ImGui::Dummy({1,bar*scale});
+        else ImGui::Dummy({1,2.f*scale});
         glassScroll(W-20,start+12,H-bar-12,H-bar-start,opacity,true);
         fadeSince(0,opacity);
         ImGui::EndChild();
@@ -1875,6 +2219,11 @@ struct Frame {
         }
     }
     void transport() {
+        const float chromeOpacity=s.fullscreen?sat(s.fullscreenControlsOpacity):1.f;
+        if(s.fullscreen&&chromeOpacity<=0.001f)return;
+        const int transportStart=d()->VtxBuffer.Size;
+        const bool interactive=!s.fullscreen||s.fullscreenControlsInteractive;
+        if(!interactive)ImGui::BeginDisabled();
         const float y=H-bar,cy=y+bar/2,center=W/2;
         auto dl=d();
         Box strip{0,y,W,bar};
@@ -1981,6 +2330,8 @@ struct Frame {
         const double volume=out.type=="volume"?out.value:s.volume;
         const std::string percent=std::to_string(int(std::round(std::clamp(volume,0.,1.)*100)))+"%";
         label(dense?lyricX-24:q-29,cy,percent,muted,body,45,1);
+        if(!interactive)ImGui::EndDisabled();
+        if(s.fullscreen)fadeSince(transportStart,chromeOpacity);
     }
 
 #include "dream_backdrop.inc"
@@ -2360,25 +2711,32 @@ struct Frame {
         const float details=smooth((u.flight-.32f)/.58f),y0=(1-details)*17.f;
         const float available=H-bar, wPad=W*.065f;
         const float controlY=s.customChrome?titleY():32;
-        noDrag({15,controlY-17,34,34});
-        if(small("collapse",32,controlY,"收起播放页").clicked){
-            if(s.fullscreen)emit("player-exit-fullscreen");
-            u.player=false;
-        }
-        icon(Icon::ChevronDown,32,controlY,23,muted);
-        // Fullscreen is distraction-free: keep the current pane mounted, but
-        // neither expose nor reserve a hit target for its windowed tabs.
-        if(!s.fullscreen)playerTabs(controlY);
-        const float fsX=W-27.f;
-        noDrag({fsX-17,controlY-17,34,34});
-        const auto fs=small("fullscreen",fsX,controlY,s.fullscreen?"退出全屏 · Esc":"全屏",true,34);
-        if(fs.clicked)emit("player-fullscreen");
-        const C fsColor=readableInk(fsX,controlY,fs.over?ink:muted);
-        for(float dx:{-1.f,1.f})for(float dy:{-1.f,1.f}){
-            const float q=s.fullscreen?4.3f:7.8f, arm=s.fullscreen?-4.f:4.f;
-            const float ax=fsX+q*dx,ay=controlY+q*dy;
-            stroke(ax,ay,ax-arm*dx,ay,fsColor,1.55f);
-            stroke(ax,ay,ax,ay-arm*dy,fsColor,1.55f);
+        const float topOpacity=s.fullscreen?sat(s.fullscreenControlsOpacity):1.f;
+        const bool topVisible=!s.fullscreen||topOpacity>.001f;
+        const bool topInteractive=!s.fullscreen||s.fullscreenControlsInteractive;
+        if(topVisible){
+            const int topStart=d()->VtxBuffer.Size;
+            if(topInteractive)noDrag({15,controlY-17,34,34});
+            if(small("collapse",32,controlY,"收起播放页",topInteractive).clicked){
+                if(s.fullscreen)emit("player-exit-fullscreen");
+                u.player=false;
+            }
+            icon(Icon::ChevronDown,32,controlY,23,muted);
+            // Fullscreen is distraction-free: keep the current pane mounted, but
+            // neither expose nor reserve a hit target for its windowed tabs.
+            if(!s.fullscreen)playerTabs(controlY);
+            const float fsX=W-27.f;
+            if(topInteractive)noDrag({fsX-17,controlY-17,34,34});
+            const auto fs=small("fullscreen",fsX,controlY,s.fullscreen?"退出全屏 · Esc":"全屏",topInteractive,34);
+            if(fs.clicked)emit("player-fullscreen");
+            const C fsColor=readableInk(fsX,controlY,fs.over?ink:muted);
+            for(float dx:{-1.f,1.f})for(float dy:{-1.f,1.f}){
+                const float q=s.fullscreen?4.3f:7.8f, arm=s.fullscreen?-4.f:4.f;
+                const float ax=fsX+q*dx,ay=controlY+q*dy;
+                stroke(ax,ay,ax-arm*dx,ay,fsColor,1.55f);
+                stroke(ax,ay,ax,ay-arm*dy,fsColor,1.55f);
+            }
+            if(s.fullscreen)fadeSince(topStart,topOpacity);
         }
         const bool stack=W<700;
         const Box art=stageArt();
@@ -3146,6 +3504,7 @@ struct Frame {
         }
         if(s.updatePlayerChrome)s.updatePlayerChrome(u.player||u.flight>0.f);
         if(s.playerVisible)s.playerVisible(u.player||u.flight>0.f);
+        if(s.overlayActive)s.overlayActive(u.panel!=Panel::None||u.songMenu.open||u.playlistMenu.open||u.playlistDialog!=PlaylistDialog::None);
         if(s.blockCaptionDrag)s.blockCaptionDrag(u.panel!=Panel::None||u.songMenu.open||u.playlistMenu.open||u.playlistDialog!=PlaylistDialog::None);
         ImGui::PopFont();ImGui::PopStyleColor(2);ImGui::PopStyleVar(5);
         return out;
@@ -3160,6 +3519,7 @@ ViewAction DrawView(const ViewState& state) {
         ui=Local{};ui.context=ImGui::GetCurrentContext();
         if(state.preview=="liked"||state.preview=="liked-queue")ui.page=Page::Liked;
         if(state.preview=="local")ui.page=Page::Local;
+        if(state.preview=="listen-stats")ui.page=Page::ListenStats;
         if(state.preview=="playlist")ui.page=Page::Playlist;
         if(state.preview=="settings"||state.preview=="settings-font"||state.preview=="settings-fonts"||
            state.preview=="settings-fonts-picker"||state.preview=="settings-cache"){

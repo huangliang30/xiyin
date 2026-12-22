@@ -304,6 +304,16 @@
             if(cta("preview-backdrop",{x+w-133.f,y+3.f,119.f,32.f},"到播放页预览",false))u.player=true;
             y+=40.f;
         }
+        group("全屏沉浸模式",Icon::Playback);
+        toggle("settings-fullscreen-autohide","全屏自动隐藏","全屏播放时，鼠标静止后自动隐藏鼠标和控制栏",s.fullscreenAutoHide);
+        static constexpr const char* fsIdle[]{"1 秒","2 秒","3 秒","5 秒","8 秒","10 秒"};
+        option("settings-fullscreen-idle","鼠标闲置时间","达到该时间后开始隐藏",fsIdle,6,s.fullscreenIdleIndex);
+        static constexpr const char* fsScope[]{"仅隐藏鼠标指针","仅隐藏播放控制栏","鼠标指针 + 播放控制栏"};
+        option("settings-fullscreen-scope","隐藏范围","选择鼠标指针、控制栏或两者",fsScope,3,s.fullscreenHideScope);
+        static constexpr const char* fsAnimation[]{"平滑淡出","立即隐藏"};
+        option("settings-fullscreen-animation","隐藏动画","选择平滑淡出或立即隐藏",fsAnimation,2,s.fullscreenHideAnimation);
+        static constexpr const char* listenChannels[]{"scrobble_v1（桌面）","WebLog（网页）"};
+        option("settings-listen-channel","听歌同步通道","选择上传网易云听歌记录的通道",listenChannels,2,s.listenChannel);
         }else if(u.settingsTab==1){
         group("字体与歌词",Icon::Typography);
         const auto fontRow=[&](const char* action,const char* name,const char* note,const std::string& family,bool lyric){
@@ -349,4 +359,3 @@
         ImGui::SetCursorScreenPos(v(x,y));
         ImGui::Dummy({1,1});
     }
-

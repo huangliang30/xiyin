@@ -14,6 +14,7 @@
 #include <atomic>
 #include <array>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -53,6 +54,10 @@
 #include <ice_glass/ice_glass.hpp>
 #include "music_provider.hpp"
 #include "netease_provider.hpp"
+#include "scrobble_v1.hpp"
+#include "weblog.hpp"
+#include "playback_queue.hpp"
+#include "fullscreen_autohide.hpp"
 #include "audio.hpp"
 #include "local_music.hpp"
 
@@ -61,6 +66,12 @@ using Microsoft::WRL::ComPtr;
 using namespace music;
 namespace {
 using Clock=std::chrono::steady_clock;
+struct ListenUploadOutcome {
+    bool accepted=false, plvAccepted=false, pldAccepted=false, responseUnknown=false, retryable=false, accountMismatch=false;
+    std::string plvFileName,pldFileName,errorClass,error;
+    int httpStatus=0, serverCode=0;
+};
+autohide::FullscreenAutoHideController g_fullscreenAutoHide;
 std::wstring wide(std::string_view s) {
     if(s.empty()) return {};
     int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),int(s.size()),nullptr,0);
@@ -615,7 +626,7 @@ std::vector<Track> demoTracks() {
 template<class P> void cancelProviderJobs(P& p){ if constexpr(requires {p.cancelPending();})p.cancelPending(); }
 template<class V> void setPlainLyrics(V& v,std::string s){if constexpr(requires {v.unsyncedLyrics;})v.unsyncedLyrics=std::move(s);}
 struct App {
-    struct Media {uint64_t request;std::string url,quality;double gainDb=0,peak=0;};
+    struct Media {uint64_t request;std::string url,quality;double gainDb=0,peak=0;PlaybackErrorKind errorKind=PlaybackErrorKind::None;};
     bool fontsChanged=true;bool viewDirty=true; std::unordered_set<std::string> likedIds;
     bool demo=false,pendingLogin=false,playRequested=true,restorePending=false,accountChanging=false;
     // Round 4 background-first state.
@@ -627,6 +638,7 @@ struct App {
     std::unordered_map<std::string,std::string> lyricCache; // last few lyric bodies, bounded
     bool requestedSeek=false,nextQueued=false; double resumePosition=0;
     uint64_t request=0,audioGen=0,loggedGen=0;
+    playback::VipSkipState vipSkip;
     AudioState loggedState=AudioState::Idle;
     Clock::time_point playStarted{}, firstClockAt{}; bool clockAdvanced=false;
     Clock::time_point nextPoll{},nextSave{};
@@ -717,6 +729,18 @@ struct App {
     struct PlaylistEdit {std::string op,id;};
     Worker playlistEditWorker;
     std::future<PlaylistEdit> fPlaylistEdit;
+    Worker listenWorker;
+    Worker listenServerWorker;
+    listensync::ListenSync listenSync;
+    listensync::ServerData serverListenData;
+    std::future<ListenUploadOutcome> fListenUpload;
+    std::future<listensync::ServerData> fListenServer;
+    std::string listenUploadingId;
+    std::string listenWeblogStartSession;
+    std::string listenAccountId;
+    std::string listenAccountKey;
+    std::string playContextLabel="播放队列", playContextId;
+    Clock::time_point nextListenUpload{}, nextListenStats{}, listenServerFetchedAt{}, nextListenVerify{};
     // A1: keep rendering at full rate while any async request is in flight so results arrive
     // at the same latency as before. Returns true if any watched future is valid.
     bool hasPendingWork() const {
@@ -726,7 +750,7 @@ struct App {
                fWallpaper.valid()||fSearch.valid()||fSearchAlbums.valid()||fSearchArtists.valid()||
                fPurchasedAlbums.valid()||fArtistAlbums.valid()||fCatalog.valid()||fRadioFill.valid()||
                fMedia.valid()||fLyrics.valid()||fLogin.valid()||fAccount.valid()||fProfile.valid()||
-               fLogout.valid()||fPlaylistEdit.valid()||fLocalScan.valid();
+               fLogout.valid()||fPlaylistEdit.valid()||fLocalScan.valid()||fListenUpload.valid()||fListenServer.valid();
     }
     // True while the Covers worker pool still has image decodes/uploads in flight.
     std::unordered_map<std::string,std::vector<Track>> demoPlaylistOverrides;
@@ -782,9 +806,19 @@ struct App {
                 return file(original, side); // Other sources retain their natural resolution.
             };
             pref.read();v.material=0;appearance.material=0;v.accentRgb=v.manualAccentRgb=appearance.color;v.followAlbumColors=appearance.followAlbumColors!=0;v.wallpaper=int(appearance.wallpaper);v.wallpaperCustomAvailable=!appearance.wallpaperPath.empty();if(!appearance.wallpaperPath.empty())chooseWallpaperImage(appearance.wallpaperPath,v.wallpaper==4);v.glassTransparency=int(appearance.transparency);v.glassRefraction=int(appearance.refraction);v.glassGloss=int(appearance.gloss);v.sidebarCollapsed=appearance.collapsed!=0;v.desktopLyrics=appearance.desktopLyrics!=0;v.desktopLyricLocked=appearance.desktopLyricLocked!=0;v.dark=true;v.glassDebug=false;v.closeToTray=appearance.closeToTray!=0;v.volume=pref.volume;v.shuffle=pref.shuffle;v.repeat=pref.repeat;
+            v.fullscreenAutoHide=appearance.fullscreenAutoHide!=0;
+            v.fullscreenIdleIndex=int(appearance.fullscreenIdleIndex);
+            v.fullscreenHideScope=int(appearance.fullscreenHideScope);
+            v.fullscreenHideAnimation=int(appearance.fullscreenHideAnimation);
+            v.listenChannel=int(appearance.listenChannel);
             audioVolumePending=float(v.volume);if(audio)audio->setVolume(float(v.volume));queue=pref.savedTracks;
             if(pref.index>=0&&pref.index<int(queue.size())){v.queueIndex=pref.index;restorePending=true;resumePosition=pref.position;v.duration=queue[pref.index].duration;v.position=resumePosition;v.seekingEnabled=v.duration>0;}
             loadLocalLibrary();
+            {
+                auto f=listenSyncFile();
+                if(!f.empty()){listenSync.configure(f);listenSync.load();}
+                v.listenStats=listenSync.stats(std::time(nullptr),10);
+            }
             // Round 4: account/recommend/likes/playlists are UI data. They are
             // requested by startUiData() the first time the main window is
             // actually shown, so a background-only start makes no requests.
@@ -1178,6 +1212,8 @@ struct App {
         const auto fill=[&](const auto& from,auto& dest){dest.clear();dest.reserve(from.size());for(const auto& t:from)dest.push_back(show(t));};
         fill(recommendations,v.recommendations);fill(likes,v.liked);fill(results,v.results);fill(queue,v.queue);fill(playlistTracks,v.playlistTracks);fill(localTracks,v.localTracks);
         v.current=(v.queueIndex>=0&&v.queueIndex<int(queue.size()))?show(queue[v.queueIndex]):ViewTrack{};
+        v.listenStats=listenSync.stats(std::time(nullptr),10);
+        v.listenServer=serverListenData;
     }
     void manageCache(bool clear=false,bool configure=false){
         if(v.cacheBusy&&!clear&&!configure)return;
@@ -1269,6 +1305,11 @@ struct App {
     }
     void save(){if(demo)return;pref.dark=true;pref.volume=v.volume;pref.shuffle=v.shuffle;pref.repeat=v.repeat;pref.index=v.queueIndex;pref.position=v.position;const auto first=queue.size()>500&&pref.index>=500?std::min(size_t(pref.index)-250,queue.size()-500):size_t(0);pref.index-=int(first);pref.savedTracks.assign(queue.begin()+first,queue.begin()+std::min(queue.size(),first+500));pref.save();}
     ~App(){
+        if(!demo){
+            settleListen("ui");
+            listenSync.save();
+            if(fListenUpload.valid())fListenUpload.wait_for(std::chrono::milliseconds(1500));
+        }
         if(coverStop)coverStop->store(true,std::memory_order_relaxed);
         if(audio)audio->pause();
         audioMeter.reset();
@@ -1279,6 +1320,12 @@ struct App {
     void useAccount(Account a) {
         diag::log("account_resolved",!a.id.empty());
         if(a.id.empty())return;
+        if(listenAccountId!=a.id){
+            if(!demo)settleListen("ui");
+            listenAccountId=a.id;listenAccountKey=listensync::accountKeyFor(a.id);
+            nextListenUpload=Clock::now();nextListenVerify={};
+            v.listenServerState=LoadState::Idle;listenServerFetchedAt={};
+        }
         const bool incomplete=a.avatar.empty()||a.name.empty()||a.name==a.id;
         v.signedIn=true;v.canLike=true;
         v.user=a.name.empty()||a.name==a.id?"网易云音乐":std::move(a.name);
@@ -1316,6 +1363,48 @@ struct App {
         if(added){saveLocalLibrary();viewDirty=true;fontsChanged=true;}
         diag::log("local_scan_done",added,localTracks.size());
     }
+    void resetVipSkipState(){
+        vipSkip.reset();
+    }
+    void finishVipSkip(){
+        v.buffering=false;v.playing=false;v.error=kPlaybackVipRestrictedMessage;
+        playRequested=false;audioGen=0;
+        vipSkip.finish();
+        if(!demo)settleListen("exception");
+        diag::log("vip_skip_exhausted",request,queue.size());
+        viewDirty=true;
+    }
+    void onVipRestricted(std::uint64_t req){
+        if(req!=request)return;
+        v.buffering=false;
+        if(!playRequested){v.playing=false;vipSkip.finish();return;}
+        if(!vipSkip.beginFailure(req,true))return; // duplicate failure callback for this request
+        diag::log("stream_vip_restricted",req);
+        if(queue.empty()||v.queueIndex<0||v.queueIndex>=int(queue.size())){finishVipSkip();return;}
+        vipSkip.noteSkipped(queue[size_t(v.queueIndex)]);
+        if(!vipSkip.next(queue,v.queueIndex,v.repeat,v.shuffle)){
+            finishVipSkip();return;
+        }
+        step(1,false,true);
+        // start() clears v.error, so re-apply the single VIP notice afterwards;
+        // it stays visible while the next (playable) track starts and never flashes repeatedly.
+        v.error=kPlaybackVipRestrictedMessage;
+        viewDirty=true;
+    }
+    void acceptMedia(const Media& x){
+        if(x.request!=request)return;
+        diag::log("stream_reply",x.request,std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-playStarted).count());
+        if(x.errorKind==PlaybackErrorKind::VipRestricted){onVipRestricted(x.request);return;}
+        if(x.errorKind!=PlaybackErrorKind::None){
+            v.buffering=false;diag::log("stream_fail",request,int(x.errorKind));v.error="获取播放地址失败。";return;
+        }
+        if(!x.url.starts_with("https://")&&!x.url.starts_with("http://")){
+            v.buffering=false;diag::log("stream_empty",request);v.error="这首歌没有可用播放地址。";return;
+        }
+        v.actualQuality=x.quality;
+        const double startPos=requestedSeek?resumePosition:0.0;requestedSeek=false;
+        audioGen=aud().open(x.url,playRequested,x.gainDb,x.peak,startPos);
+    }
     void update(bool hidden=false) {
         covers.tick(hidden);if(appearanceDirty&&Clock::now()>=appearanceSave)saveAppearance();
         if(!v.libraryNotice.empty()&&Clock::now()>=libraryNoticeUntil)v.libraryNotice.clear();
@@ -1335,6 +1424,43 @@ struct App {
             v.cacheBusy=false;v.cacheAvailable=use.available;v.cacheBytes=use.bytes;v.cacheEntries=use.entries;
             if(cacheWasClear)v.cacheNotice=!use.available?"未能访问缓存目录":use.entries?"有图片正在使用，稍后再清理":"图片缓存已清除";
         },[&]{v.cacheBusy=false;v.cacheNotice="暂时无法整理缓存";});
+        receive(fListenUpload,[&](const ListenUploadOutcome& out){
+            const auto nowSec=std::time(nullptr);
+            if(!listenUploadingId.empty()){
+                if(out.accountMismatch){
+                    listenSync.markAccountMismatch(listenUploadingId,nowSec);
+                    diag::log("listen_upload_skip");nextListenUpload=Clock::now()+std::chrono::seconds(30);
+                }else if(out.accepted){
+                    listenSync.markUploadProgress(listenUploadingId,out.plvAccepted,out.pldAccepted,out.plvFileName,out.pldFileName,out.httpStatus,out.serverCode,nowSec);
+                    diag::log("listen_upload_accepted");nextListenUpload=Clock::now();nextListenVerify={};
+                }else{
+                    if(out.plvAccepted||out.pldAccepted)
+                        listenSync.markUploadProgress(listenUploadingId,out.plvAccepted,out.pldAccepted,out.plvFileName,out.pldFileName,out.httpStatus,out.serverCode,nowSec);
+                    listenSync.markUploadFailed(listenUploadingId,out.errorClass,out.error,nowSec,out.retryable,out.responseUnknown,
+                                                out.httpStatus,out.serverCode);
+                    diag::log("listen_upload_fail",out.retryable?1:0,out.httpStatus,out.serverCode);
+                    nextListenUpload=Clock::now()+std::chrono::seconds(2);
+                }
+            }
+            listenUploadingId.clear();viewDirty=true;
+        },[&]{
+            if(!listenUploadingId.empty()){
+                listenSync.markUploadFailed(listenUploadingId,"client_exception","上传任务异常",std::time(nullptr),true,true);
+                listenUploadingId.clear();
+            }
+            nextListenUpload=Clock::now()+std::chrono::seconds(5);viewDirty=true;
+        });
+        receive(fListenServer,[&](auto data){
+            serverListenData=std::move(data);
+            v.listenServerState=(serverListenData.loggedIn&&serverListenData.ok)?LoadState::Ready:LoadState::Failed;
+            listenServerFetchedAt=Clock::now();viewDirty=true;
+            diag::log("listen_server_ready",serverListenData.ok?1:0);
+            verifyListenSessions(serverListenData);
+        },[&](const char* detail){
+            serverListenData={};serverListenData.error=detail;
+            v.listenServerState=LoadState::Failed;listenServerFetchedAt=Clock::now();viewDirty=true;
+            diag::log("listen_server_fail");
+        });
         receive(fLocalScan,[&](const std::vector<Track>& list){acceptLocalScan(list);},[&]{
             localScanning=false;v.localScanning=false;v.localNotice="本地音乐扫描失败";viewDirty=true;
             diag::log("local_scan_fail");
@@ -1361,10 +1487,13 @@ struct App {
             const std::string_view error=detail;
             const bool stale=error.starts_with("歌曲信息不一致")||error.starts_with("这首歌的编号无效");
             const bool rejected=error.starts_with("网易云音乐拒绝")||error.find("风险")!=error.npos||error.find("拒绝")!=error.npos;
+            const bool throttled=error.find("风险")!=error.npos||error.find("频繁")!=error.npos||
+                error.find("460")!=error.npos||error.find("405")!=error.npos;
             const bool unsent=error.find("未修改「我喜欢」")!=error.npos;
             const bool syncing=error.starts_with("网易云音乐已收到请求");
             v.error=stale?"歌曲信息已变化，没有修改收藏。":
                 unsent?"暂时读不到歌曲或收藏状态，没有修改收藏。":
+                throttled?"网易云风控或操作频繁，收藏未生效；请约 30 秒后再试。":
                 rejected?"网易云音乐没有接受这次收藏操作。":
                 syncing?"网易云音乐已收到请求，正在刷新「我的喜欢」。":
                 "收藏结果还不确定，正在重新读取「我的喜欢」。";
@@ -1452,7 +1581,7 @@ struct App {
                 if(radioStock.size()<size_t(radioBatchSize)&&fresh>0)requestRadio(false);
             }
         },[&]{radioLoadFailed();});
-        receive(fMedia,[&](auto x){if(x.request!=request)return; diag::log("stream_reply",x.request,std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-playStarted).count());if(!x.url.starts_with("https://")&&!x.url.starts_with("http://")){v.buffering=false;diag::log("stream_empty",request);fail("这首歌没有可用播放地址。");return;}v.actualQuality=std::move(x.quality);const double startPos=requestedSeek?resumePosition:0.0;requestedSeek=false;audioGen=aud().open(x.url,playRequested,x.gainDb,x.peak,startPos);},[&]{v.buffering=false;diag::log("stream_fail",request);fail("获取播放地址失败。");});
+        receive(fMedia,[&](const Media& x){acceptMedia(x);},[&]{v.buffering=false;diag::log("stream_fail",request);v.error="获取播放地址失败。";});
         receive(fLyrics,[&](auto x){
             if(x.first!=request)return;
             v.lyrics=parseLrc(x.second);fontsChanged=true;v.lyricsState=x.second.empty()?2:0;
@@ -1491,8 +1620,9 @@ struct App {
                 v.seekingEnabled=s.seekable;if(s.duration>0)v.duration=s.duration;
                 if(s.state==AudioState::Playing||s.state==AudioState::Paused||s.state==AudioState::Ended)v.position=s.position;
                 
-                if(s.state==AudioState::Error){v.error="无法播放这首歌。可重试或切换下一首。";audioGen=0;}
-                if(s.state==AudioState::Ended){audioGen=0;step(1,true);}
+                if(s.state==AudioState::Error){settleListen("exception");v.error="无法播放这首歌。可重试或切换下一首。";audioGen=0;}
+                if(s.state==AudioState::Ended){settleListen("playend");audioGen=0;step(1,true);}
+                else observeListen(s.state,s.position);
             }
         }
         if(!hidden&&v.playing&&!audioMeter)audioMeter=std::make_unique<AppPeakMeter>();
@@ -1508,11 +1638,16 @@ struct App {
             save();saveDirty=false;
             nextSave=Clock::now()+std::chrono::seconds(v.playing?30:60);
         }
+        pumpListenUpload();
+        pumpListenVerification();
+        if(!hidden&&Clock::now()>=nextListenStats){nextListenStats=Clock::now()+std::chrono::seconds(2);v.listenStats=listenSync.stats(std::time(nullptr),10);}
         sync();if(!hidden&&commentsOpen&&commentMid!=v.current.id)fetchComments();if(!hidden)colors();
         maybeRequestLyrics();
     }
-    void start(int idx,bool autoplay=true,bool restore=false) {
+    void start(int idx,bool autoplay=true,bool restore=false,bool fromVipSkip=false) {
         if(idx<0||idx>=int(queue.size()))return;
+        if(!fromVipSkip)resetVipSkipState();
+        settleListen("ui");
         nextQueued=false;radioWaiting=false;radioAutoSuppressed=false;
         if(v.queueIndex>=0&&v.queueIndex!=idx)history.push_back(v.queueIndex);
         viewDirty=true;v.queueIndex=idx;auto t=queue[idx];localPlayback=!t.localPath.empty();v.duration=t.duration;v.position=restore?resumePosition:0;
@@ -1530,16 +1665,32 @@ struct App {
             audioGen=aud().open(t.localPath,playRequested,t.gainDb,t.peak,pos);
             return;
         }
+        listenBegin(t);
         diag::log("play_request",gen,idx,queue.size());
         v.actualQuality.clear();
         const auto wanted=playbackQualityKeys[size_t(v.musicQuality)];
         fMedia=mediaWorker.post([p,t,gen,wanted]{
-            auto stream=p->playStream(t,wanted);
-            return Media{gen,std::move(stream.url),std::move(stream.quality),t.gainDb,t.peak};
+            try{
+                auto stream=p->playStream(t,wanted);
+                Media m; m.request=gen; m.url=std::move(stream.url); m.quality=std::move(stream.quality); m.gainDb=t.gainDb; m.peak=t.peak; return m;
+            }catch(const PlaybackError& e){
+                Media m; m.request=gen; m.gainDb=t.gainDb; m.peak=t.peak; m.errorKind=e.kind(); return m;
+            }catch(...){
+                Media m; m.request=gen; m.gainDb=t.gainDb; m.peak=t.peak; m.errorKind=PlaybackErrorKind::UnknownError; return m;
+            }
         },true);
     }
-    void step(int dir,bool ended=false){
+    void step(int dir,bool ended=false,bool fromVipSkip=false){
         if(queue.empty())return;
+        if(fromVipSkip){
+            if(v.queueIndex<0||v.queueIndex>=int(queue.size())){finishVipSkip();return;}
+            vipSkip.noteSkipped(queue[size_t(v.queueIndex)]);
+            const auto next=vipSkip.next(queue,v.queueIndex,v.repeat,v.shuffle);
+            if(!next){finishVipSkip();return;}
+            vipSkip.noteSkipped(queue[size_t(*next)]);
+            start(*next,true,false,true);
+            return;
+        }
         if(dir>0&&nextQueued&&v.queueIndex+1<int(queue.size())){start(v.queueIndex+1);return;}
         int next=v.queueIndex+dir;
         if(ended&&v.repeat==2){start(v.queueIndex);return;}
@@ -1563,6 +1714,156 @@ struct App {
     }
     const std::vector<Track>& source(const std::string& s) const {
         if(s=="liked")return likes;if(s=="results")return results;if(s=="queue"||s=="current")return queue;if(s=="playlist")return playlistTracks;if(s=="local")return localTracks;return recommendations;
+    }
+    std::filesystem::path listenSyncFile() const{
+        auto p=prefPath();return p.empty()?std::filesystem::path{}:p.parent_path()/L"listen-sync-v1.txt";
+    }
+    void listenBegin(const Track& t){
+        if(demo||!t.localPath.empty()||t.id.empty())return;
+        listensync::SessionInput in;
+        in.songId=t.id;in.title=t.title;in.artist=t.artist;in.album=t.album;
+        in.sourceId=playContextId;in.sourcePlaylist=playContextLabel;
+        in.accountKey=listenAccountKey;in.durationSeconds=double(t.duration);
+        in.uploadChannel=v.listenChannel;
+        listenSync.beginSession(in,std::time(nullptr));
+        listenWeblogStartSession.clear();
+        if(v.listenChannel==int(listensync::UploadChannel::Weblog)&&v.signedIn&&!listenAccountKey.empty()){
+            long long id=0;
+            try{id=std::stoll(t.id);}catch(...){id=0;}
+            if(id>0){
+                listenWeblogStartSession=listenSync.activeSession().sessionId;
+                auto p=provider;const auto key=listenAccountKey;
+                (void)listenWorker.post([p,id,key]{
+                    try{
+                        const auto session=p->listenAccountSession();
+                        if(!session.accountId.empty()&&listensync::accountKeyFor(session.accountId)==key)
+                            weblog::uploadStart(id,session.cookieHeader);
+                    }catch(...){}
+                });
+            }
+        }
+        v.listenStats=listenSync.stats(std::time(nullptr),10);
+    }
+    void settleListen(const char* reason){
+        if(demo)return;
+        auto ended=listenSync.endSession(reason,std::time(nullptr));
+        if(ended)diag::log("listen_settle",int(ended->syncState),int64_t(std::llround(ended->actualListenSeconds)));
+        v.listenStats=listenSync.stats(std::time(nullptr),10);
+        nextListenUpload=Clock::now();
+        pumpListenUpload();
+        viewDirty=true;
+    }
+    void observeListen(AudioState state,double position){
+        if(demo||!listenSync.active())return;
+        const auto nowSec=std::time(nullptr);
+        listenSync.observePlayback(state==AudioState::Playing,position,v.duration,nowSec);
+        listenSync.checkpoint(nowSec,false);
+    }
+    void pumpListenUpload(){
+        if(demo||!v.signedIn||listenAccountKey.empty()||fListenUpload.valid()||Clock::now()<nextListenUpload)return;
+        const auto nowSec=std::time(nullptr);
+        auto s=listenSync.nextPending(listenAccountKey,nowSec);
+        if(!s){nextListenUpload=Clock::now()+std::chrono::seconds(2);return;}
+        const int totalSec=std::max(1,int(std::llround(s->durationSeconds)));
+        const int playedSec=std::clamp(int(std::llround(s->actualListenSeconds)),1,totalSec);
+        long long songIdNum=0;
+        try{songIdNum=std::stoll(s->songId);}catch(...){songIdNum=0;}
+        if(songIdNum<=0){
+            listenSync.markUploadFailed(s->sessionId,"protocol","歌曲 ID 无效",nowSec,false,false);
+            diag::log("listen_upload_fail",0,0);
+            nextListenUpload=Clock::now()+std::chrono::seconds(2);return;
+        }
+        listenUploadingId=s->sessionId;
+        listenSync.markSending(s->sessionId,nowSec);
+        ncbl::SongInfo song;
+        song.id=songIdNum;song.name=s->title;song.artist=s->artist;song.bitrate=320;song.level="exhigh";song.timeSeconds=totalSec;
+        ncbl::SourceInfo source;
+        source.id=s->sourceId.empty()?s->songId:s->sourceId;source.type="track";source.name="list";
+        const bool plvAccepted=s->plvAccepted,pldAccepted=s->pldAccepted;
+        const std::string expectedKey=listenAccountKey;
+        const int channel=s->uploadChannel;
+        const std::string endReason=s->endReason;
+        const bool weblogStarted=channel==int(listensync::UploadChannel::Weblog)&&listenWeblogStartSession==s->sessionId;
+        auto p=provider;
+        diag::log("listen_upload_start",playedSec,songIdNum);
+        fListenUpload=listenWorker.post([p,song,source,playedSec,totalSec,plvAccepted,pldAccepted,expectedKey,channel,endReason,songIdNum,weblogStarted]{
+            ListenUploadOutcome out;
+            try{
+                const auto session=p->listenAccountSession();
+                if(session.accountId.empty()||listensync::accountKeyFor(session.accountId)!=expectedKey){
+                    out.accountMismatch=true;return out;
+                }
+                if(channel==int(listensync::UploadChannel::Weblog)){
+                    auto copyError=[&](const weblog::UploadResult& r){
+                        out.errorClass=r.errorClass;out.error=r.errorDetail;out.retryable=r.retryable;
+                        out.responseUnknown=r.responseUnknown;out.httpStatus=r.httpStatus;out.serverCode=r.serverCode;
+                    };
+                    if(!plvAccepted&&!weblogStarted){
+                        const auto start=weblog::uploadStart(songIdNum,session.cookieHeader);
+                        if(!start.accepted){copyError(start);return out;}
+                    }
+                    out.plvAccepted=true;
+                    const auto finish=weblog::uploadFinish(songIdNum,playedSec,endReason=="playend",session.cookieHeader);
+                    if(!finish.accepted){copyError(finish);return out;}
+                    out.pldAccepted=true;out.accepted=true;
+                    return out;
+                }
+                const auto ctx=scrobblev1::makeContext(session.accountId,session.cookieHeader);
+                const auto rep=scrobblev1::upload(ctx,song,source,playedSec,totalSec,plvAccepted,pldAccepted,ncbl::kClientlogHost,15);
+                out.accepted=rep.accepted;out.plvAccepted=rep.plvAccepted;out.pldAccepted=rep.pldAccepted;
+                out.responseUnknown=rep.responseUnknown;out.retryable=rep.retryable;
+                out.plvFileName=rep.plvFileName;out.pldFileName=rep.pldFileName;
+                out.errorClass=scrobblev1::errorClassName(rep.error);out.error=rep.errorDetail;
+                out.httpStatus=rep.httpStatus;out.serverCode=rep.serverCode;
+            }catch(const std::exception& e){
+                out.errorClass="client_exception";out.error=e.what();out.retryable=true;out.responseUnknown=true;
+            }
+            return out;
+        });
+    }
+    void fetchListenServer(bool force=false){
+        if(demo)return;
+        if(!v.signedIn){v.listenServerState=LoadState::Idle;viewDirty=true;return;}
+        if(fListenServer.valid())return;
+        const auto now=Clock::now();
+        if(!force&&listenServerFetchedAt!=Clock::time_point{}&&now-listenServerFetchedAt<std::chrono::seconds(60))return;
+        v.listenServerState=LoadState::Loading;viewDirty=true;diag::log("listen_server_start");
+        auto p=provider;
+        fListenServer=listenServerWorker.post([p]{return p->listenServerData();});
+    }
+    static bool serverMatchesListenSession(const listensync::PlaySession& s,const listensync::ServerData& d){
+        const std::int64_t startMs=s.startedAt*1000;
+        auto hit=[&](const listensync::ServerSong& x){
+            if(x.songId!=s.songId||x.playTime<=0)return false;
+            if(x.playTime>=100000000000LL)return x.playTime>=startMs-5000;
+            return x.playTime>=s.startedAt-5;
+        };
+        if(d.recentOk)for(const auto& x:d.recent)if(hit(x))return true;
+        if(d.todayOk)for(const auto& x:d.todaySongs)if(hit(x))return true;
+        return false;
+    }
+    void verifyListenSessions(const listensync::ServerData& d){
+        if(!d.loggedIn||!d.ok)return;
+        const auto nowSec=std::time(nullptr);
+        const auto cands=listenSync.verificationCandidates(nowSec);
+        if(cands.empty())return;
+        for(const auto& s:cands){
+            if(serverMatchesListenSession(s,d))listenSync.markVerificationAttempt(s.sessionId,true,nowSec);
+            else if(d.recentOk||d.todayOk||d.weekRankOk)listenSync.markVerificationAttempt(s.sessionId,false,nowSec);
+        }
+        v.listenStats=listenSync.stats(nowSec,10);viewDirty=true;
+    }
+    void pumpListenVerification(){
+        if(demo||!v.signedIn||fListenServer.valid()||Clock::now()<nextListenVerify)return;
+        nextListenVerify=Clock::now()+std::chrono::seconds(15);
+        const auto nowSec=std::time(nullptr);
+        const auto cands=listenSync.verificationCandidates(nowSec);
+        if(cands.empty())return;
+        const auto now=Clock::now();
+        if(listenServerFetchedAt!=Clock::time_point{}&&now-listenServerFetchedAt<std::chrono::seconds(10)){
+            verifyListenSessions(serverListenData);return;
+        }
+        fetchListenServer(true);
     }
     void libraryMessage(std::string text){v.libraryNotice=std::move(text);libraryNoticeUntil=Clock::now()+std::chrono::seconds(4);}
     void editPlaylist(const ViewAction& a) {
@@ -1682,6 +1983,11 @@ struct App {
             if(!demo){audioBalancePending=a.index;if(audio)audio->setVolumeBalance(a.index);}markAppearance();}
         else if(k=="settings-wave"){v.waveProgress=!v.waveProgress;appearance.waveProgress=v.waveProgress;markAppearance();}
         else if(k=="settings-close-to-tray"){v.closeToTray=!v.closeToTray;appearance.closeToTray=DWORD(v.closeToTray);markAppearance();}
+        else if(k=="settings-fullscreen-autohide"){v.fullscreenAutoHide=!v.fullscreenAutoHide;appearance.fullscreenAutoHide=DWORD(v.fullscreenAutoHide);markAppearance();}
+        else if(k=="settings-fullscreen-idle"&&a.index>=0&&a.index<6){v.fullscreenIdleIndex=a.index;appearance.fullscreenIdleIndex=DWORD(a.index);markAppearance();}
+        else if(k=="settings-fullscreen-scope"&&a.index>=0&&a.index<3){v.fullscreenHideScope=a.index;appearance.fullscreenHideScope=DWORD(a.index);markAppearance();}
+        else if(k=="settings-fullscreen-animation"&&a.index>=0&&a.index<2){v.fullscreenHideAnimation=a.index;appearance.fullscreenHideAnimation=DWORD(a.index);markAppearance();}
+        else if(k=="settings-listen-channel"&&a.index>=0&&a.index<2){v.listenChannel=a.index;appearance.listenChannel=DWORD(a.index);markAppearance();}
         else if(k=="settings-backdrop"){v.backdropMode=std::clamp(a.index,0,3);appearance.dynamicBackdrop=DWORD(v.backdropMode);markAppearance();}
         else if(k=="glass-debug-toggle"){v.glassDebug=!v.glassDebug;appearance.glassDebug=v.glassDebug;markAppearance();}
         else if(k=="material"){v.material=0;appearance.material=0;}
@@ -1731,7 +2037,10 @@ struct App {
         else if(k=="comments-more")fetchComments(true);
         else if(k=="login"&&!demo){if(fLogin.valid())return;v.qr.clear();v.error.clear();pendingLogin=true;diag::log("qr_begin");v.status="正在获取登录二维码…";auto p=provider;fLogin=accountWorker.post([p]{return p->beginLogin();});}
         else if(k=="cancel-login"&&!demo){pendingLogin=false;v.qr.clear();provider->cancelLogin();diag::log("qr_cancel");fLogin={};}
-        else if(k=="logout"&&!demo){resetRadio();pendingLogin=false;accountChanging=true;v.signedIn=false;v.canLike=false;fLikeWrite={};v.likePendingId.clear();v.user.clear();v.avatar.clear();v.qr.clear();likes.clear();recommendations.clear();clearPlaylists();closeComments();fRecs={};fAccount={};fProfile={};fLogin={};fLikes={};try{provider->logout();accountChanging=false;refresh();}catch(...){accountChanging=false;v.error="退出账号未完成，请重试。";}}
+        else if(k=="logout"&&!demo){
+            settleListen("ui");listenAccountId.clear();listenAccountKey.clear();serverListenData={};v.listenServerState=LoadState::Idle;
+            listenServerFetchedAt={};nextListenVerify={};fListenServer={};viewDirty=true;
+            resetRadio();pendingLogin=false;accountChanging=true;v.signedIn=false;v.canLike=false;fLikeWrite={};v.likePendingId.clear();v.user.clear();v.avatar.clear();v.qr.clear();likes.clear();recommendations.clear();clearPlaylists();closeComments();fRecs={};fAccount={};fProfile={};fLogin={};fLikes={};try{provider->logout();accountChanging=false;refresh();}catch(...){accountChanging=false;v.error="退出账号未完成，请重试。";}}
         else if(k=="search"){
             const auto start=a.text.find_first_not_of(" \t\r\n");
             if(start==std::string::npos)return;
@@ -1766,6 +2075,12 @@ struct App {
                 else {queue.insert(queue.begin()+std::min<size_t>(queue.size(),size_t(v.queueIndex+1)),std::move(track));history.clear();nextQueued=true;radioAutoSuppressed=false;ensureRadioQueue();}
             }else if(k=="enqueue"){if(queue.size()<500){queue.push_back(rows[a.index]);radioAutoSuppressed=false;ensureRadioQueue();}}
             else {if(a.text!="queue"&&a.text!="current"){
+                auto digitId=[](const std::string& id){if(id.empty())return std::string{};for(char c:id)if(c<'0'||c>'9')return std::string{};return id;};
+                if(a.text=="playlist"){playContextId=digitId(v.selectedPlaylist.id);playContextLabel=v.selectedPlaylist.title.empty()?(v.selectedPlaylist.artist?"歌手":v.selectedPlaylist.album?"专辑":"歌单"):v.selectedPlaylist.title;}
+                else if(a.text=="liked"){playContextId.clear();playContextLabel="我的喜欢";}
+                else if(a.text=="results"){playContextId.clear();playContextLabel="搜索结果";}
+                else if(a.text=="recommendations"){playContextId.clear();playContextLabel="推荐歌曲";}
+                else{playContextId.clear();playContextLabel="播放队列";}
                 resetRadio(a.text=="playlist"&&v.selectedPlaylist.personalFm);
                 if(radioQueue){
                     const auto first=(a.index/radioBatchSize)*radioBatchSize;
@@ -1784,11 +2099,11 @@ struct App {
             if(demo){v.playing=!v.playing;return;}
             if(restorePending&&v.queueIndex>=0){start(v.queueIndex,true,true);return;}
             if(v.buffering){playRequested=!playRequested;if(audioGen){if(playRequested)aud().play();else if(audio)audio->pause();}return;}
-            if(v.playing){if(audio)audio->pause();}else if(audioGen)aud().play();else if(v.queueIndex>=0)start(v.queueIndex);
+            if(v.playing){if(!demo)listenSync.checkpoint(std::time(nullptr),true);if(audio)audio->pause();}else if(audioGen)aud().play();else if(v.queueIndex>=0)start(v.queueIndex);
         }
         else if(k=="next"||k=="prev")step(k=="next"?1:-1);
         else if(k=="seek"){
-            if(v.seekingEnabled||demo){v.position=std::max(0.,a.value);if(restorePending)resumePosition=v.position;else if(!demo&&audio)audio->seek(v.position);}
+            if(v.seekingEnabled||demo){v.position=std::max(0.,a.value);if(!demo)listenSync.noteSeek(v.position);if(restorePending)resumePosition=v.position;else if(!demo&&audio)audio->seek(v.position);}
         }
         else if(k=="volume"){v.volume=std::clamp(a.value,0.,1.);audioVolumePending=float(v.volume);if(!demo&&audio)audio->setVolume(float(v.volume));}
         else if(k=="shuffle"){v.shuffle=!v.shuffle;history.clear();}
@@ -1831,6 +2146,16 @@ struct App {
                 fLikeWrite=likeWriteWorker.post([providerCopy,t=*track,on]{
                     providerCopy->setLiked(t,on);return LikeResult{t,on};
                 });
+            }
+        }
+        else if(k=="listen-stats-open"){fetchListenServer(false);}
+        else if(k=="listen-stats-refresh"){fetchListenServer(true);}
+        else if(k=="listen-record-retry"){
+            const auto nowSec=std::time(nullptr);
+            if(listenSync.requeueFailed(a.text,listenAccountKey,nowSec)){
+                v.listenStats=listenSync.stats(nowSec,10);
+                nextListenUpload=Clock::now();
+                viewDirty=true;
             }
         }
         else if(k=="clear-error")v.error.clear();
@@ -2278,6 +2603,28 @@ LRESULT CALLBACK wnd(HWND h,UINT m,WPARAM w,LPARAM l){
         else if(w==HotkeyPrev)taskbarMedia.enqueue(TaskbarMedia::Action::Previous);
         return 0;
     }
+    if(m==WM_SETFOCUS)g_fullscreenAutoHide.OnFocusChanged(true);
+    else if(m==WM_KILLFOCUS)g_fullscreenAutoHide.OnFocusChanged(false);
+    else if(m==WM_ACTIVATE)g_fullscreenAutoHide.OnFocusChanged(LOWORD(w)!=WA_INACTIVE);
+    if(m==WM_SETCURSOR&&LOWORD(l)==HTCLIENT&&playerFullscreen.active&&
+       g_fullscreenAutoHide.CursorShouldHide()&&h==GetForegroundWindow()&&GetFocus()==h&&
+       !IsIconic(h)&&IsWindowVisible(h)){
+        SetCursor(nullptr);
+        return TRUE;
+    }
+    if(playerFullscreen.active){
+        if(m==WM_MOUSEMOVE){
+            const POINT pt{GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+            g_fullscreenAutoHide.OnMouseMove(pt.x,pt.y);
+        }else if(m==WM_LBUTTONDOWN||m==WM_LBUTTONUP||m==WM_LBUTTONDBLCLK||
+                 m==WM_RBUTTONDOWN||m==WM_RBUTTONUP||m==WM_RBUTTONDBLCLK||
+                 m==WM_MBUTTONDOWN||m==WM_MBUTTONUP||m==WM_MBUTTONDBLCLK||
+                 m==WM_XBUTTONDOWN||m==WM_XBUTTONUP||m==WM_XBUTTONDBLCLK){
+            g_fullscreenAutoHide.OnMouseButton();
+        }else if(m==WM_MOUSEWHEEL||m==WM_MOUSEHWHEEL){
+            g_fullscreenAutoHide.OnMouseWheel();
+        }
+    }
     if(m==WM_NCHITTEST&&frameChrome.enabled){
         POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ScreenToClient(h,&p);return playerFrameHit(h,p);
     }
@@ -2295,7 +2642,11 @@ LRESULT CALLBACK wnd(HWND h,UINT m,WPARAM w,LPARAM l){
     }
     LRESULT result{}; if(frameChrome.message(h,m,w,l,result))return result;
     if(m==WM_DPICHANGED){const auto& r=*reinterpret_cast<const RECT*>(l);SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);return 0;}
-    if(m==WM_DESTROY){g_workerWakeHwnd.store(nullptr);unregisterMediaHotkeys(h);PostQuitMessage(0);return 0;}
+    if(m==WM_DESTROY){
+        if(g_fullscreenAutoHide.CursorShouldHide()&&h==GetForegroundWindow())SetCursor(LoadCursorW(nullptr,IDC_ARROW));
+        g_fullscreenAutoHide.Shutdown();
+        g_workerWakeHwnd.store(nullptr);unregisterMediaHotkeys(h);PostQuitMessage(0);return 0;
+    }
     if(m==WM_GETMINMAXINFO&&!captureWindow){auto* p=reinterpret_cast<MINMAXINFO*>(l);const UINT z=GetDpiForWindow(h);p->ptMinTrackSize={MulDiv(640,z,96),MulDiv(460,z,96)};return 0;}
     if(ImGui::GetCurrentContext()&&ImGui_ImplWin32_WndProcHandler(h,m,w,l))return 1;
     return DefWindowProcW(h,m,w,l);
@@ -2798,6 +3149,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     int rc=0;
     try{
         App app(base,sample);app.mainWindow=hwnd;diag::log("boot_app",bootMs(),0,0);
+        bool fullscreenUiOverlay=false;
         std::unique_ptr<TrayPanel> trayPanel;
         if(!sample){
             trayPanel=std::make_unique<TrayPanel>(hwnd);
@@ -2816,6 +3168,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         app.v.glassMaterial=[&](GlassRole role){return lab.profiles.material(role,app.v.dark,app.v.material);};
         app.v.glassOverride=[&](GlassRole role){return lab.profiles.forRole(role,app.v.dark)[MaterialMode];};
         app.v.playerVisible=[&app](bool on){app.setPlayerVisible(on);};
+        app.v.overlayActive=[&](bool on){fullscreenUiOverlay=on;};
         if(libraryUiTest==13)app.v.wallpaper=1;
         if(sample&&requestedWallpaper>=0)app.v.wallpaper=requestedWallpaper;
         if(sample&&requestedBackdrop>=0)app.v.backdropMode=requestedBackdrop;
@@ -2953,6 +3306,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
             (void)tag;
         };
         POINT lastCursor{};GetCursorPos(&lastCursor);
+        bool fullscreenCursorHidden=false,fullscreenCursorWantHidden=false,fullscreenCursorFlag=false;
         bool done=false;bool didPause=false,didResume=false,didNext=false,didLiked=false,didLogin=false,didCancel=false,didTune=false,didReset=false,didSearch=false,didCollapse=false,didExpand=false,didDesktop=false,didUnlock=false,didWallpaper=false,didFollow=false;for(int frame=0;!done;frame++){
             bool sawMessage=false;
             { POINT cur{};if(GetCursorPos(&cur)&&(cur.x!=lastCursor.x||cur.y!=lastCursor.y)){lastCursor=cur;sawMessage=true;} }
@@ -3005,6 +3359,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
             const bool occluded=occludedSince!=Clock::time_point{}&&Clock::now()-occludedSince>=std::chrono::milliseconds(500);
             const bool background=hiddenNow||occluded;
             if(background){
+                g_fullscreenAutoHide.OnWindowHidden();
                 if(trayWindow.hidden())lab.close();
                 if(backgroundSince==Clock::time_point{})backgroundSince=Clock::now();
                 app.setBackgroundMode(true);
@@ -3026,7 +3381,41 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
                 continue;
             }
             backgroundSince={};occludedSince={};
+            g_fullscreenAutoHide.OnWindowShown();
             app.setBackgroundMode(false);
+            {
+                const bool focused=hwnd==GetForegroundWindow()&&GetFocus()==hwnd&&!IsIconic(hwnd)&&IsWindowVisible(hwnd);
+                g_fullscreenAutoHide.OnFocusChanged(focused);
+                autohide::Options opt;
+                opt.enabled=app.v.fullscreenAutoHide;
+                static constexpr int idleSeconds[]={1,2,3,5,8,10};
+                opt.idleTimeout=std::chrono::seconds(idleSeconds[std::clamp(app.v.fullscreenIdleIndex,0,5)]);
+                opt.scope=static_cast<autohide::HideScope>(std::clamp(app.v.fullscreenHideScope,0,2));
+                opt.animation=static_cast<autohide::HideAnimation>(std::clamp(app.v.fullscreenHideAnimation,0,1));
+                g_fullscreenAutoHide.SetOptions(opt);
+                const bool uiBusy=fullscreenUiOverlay||io.WantTextInput||(trayPanel&&trayPanel->visible())||lab.isOpen();
+                g_fullscreenAutoHide.SetUiBusy(uiBusy);
+                g_fullscreenAutoHide.Update();
+                app.v.fullscreenControlsOpacity=g_fullscreenAutoHide.ControlsOpacity();
+                app.v.fullscreenControlsInteractive=g_fullscreenAutoHide.ControlsInteractive();
+
+                const bool wantHidden=g_fullscreenAutoHide.CursorShouldHide()&&focused;
+                if(wantHidden&&!fullscreenCursorHidden){
+                    POINT pt{};RECT cr{};
+                    if(GetCursorPos(&pt)&&GetClientRect(hwnd,&cr)&&WindowFromPoint(pt)==hwnd&&PtInRect(&cr,{pt.x,pt.y})){
+                        SetCursor(nullptr);fullscreenCursorHidden=true;
+                    }
+                }else if(!wantHidden&&(fullscreenCursorHidden||fullscreenCursorWantHidden)){
+                    if(hwnd==GetForegroundWindow())SetCursor(LoadCursorW(nullptr,IDC_ARROW));
+                    fullscreenCursorHidden=false;
+                }
+                fullscreenCursorWantHidden=wantHidden;
+                if(wantHidden&&!fullscreenCursorFlag){
+                    io.ConfigFlags|=ImGuiConfigFlags_NoMouseCursorChange;fullscreenCursorFlag=true;
+                }else if(!wantHidden&&fullscreenCursorFlag){
+                    io.ConfigFlags&=~ImGuiConfigFlags_NoMouseCursorChange;fullscreenCursorFlag=false;
+                }
+            }
             if(backgroundTrimmed){
                 backgroundTrimmed=false;
                 if(!sample&&basePriority)SetPriorityClass(GetCurrentProcess(),basePriority);
@@ -3101,7 +3490,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
                     press(10,297,23);
                     if(frame==21)io.AddInputCharactersUTF8("海边");
                     if(frame==27||frame==28)io.AddKeyEvent(ImGuiKey_Enter,frame==27);
-                }else if(libraryUiTest==1){press(10,92,405);press(26,300,264);}
+                }else if(libraryUiTest==1){press(10,92,444);press(26,300,264);}
                 else if(libraryUiTest==2){press(10,682,23);press(25,817,94);press(38,938,278);}
                 else if(libraryUiTest==3){press(10,319,200);press(27,1178,106);}
                 else if(libraryUiTest==4){
@@ -3114,7 +3503,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
                 else if(libraryUiTest==8){press(10,186,683);press(22,450,156);press(32,1060,444);press(40,708,156);press(45,1034,320);press(48,1034,320);}
                 else if(libraryUiTest==9){press(12,311,232);press(26,261,113);press(35,352,132);press(45,310,232);}
                 else if(libraryUiTest==10){
-                    press(10,170,371);
+                       press(10,170,410);
                     if(frame==19)io.AddInputCharactersUTF8("离线新建歌单");
                     if(frame==30||frame==31)io.AddKeyEvent(ImGuiKey_Enter,frame==30);
                 }
@@ -3165,6 +3554,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
                 if(frame==12||frame==13){io.AddMousePosEvent(1231,265);io.AddMouseButtonEvent(0,frame==12);}
             }
             app.v.editGlass={};if(app.v.glassDebug||labPickTest)app.v.editGlass=pickGlass;
+            app.v.listenUploadingId=app.listenUploadingId;
             ImGui::NewFrame();auto a=DrawView(app.v);ImGui::Render();++drawViewCount;
             if(labPickTest&&(pendingGlass>=0||frame>=24)){rc=pendingGlass==labPickRole?0:67;break;}
             if(!captureWindow&&pendingGlass>=0){lab.open(hwnd,pendingGlass);pendingGlass=-1;}if(!captureWindow||(!interaction&&frame==captureTick)||(libraryUiTest==13&&frame==52))gpu.finish(app.v);
@@ -3222,8 +3612,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
             if(frame==0)diag::log("boot_present",bootMs(),0,0);
             if(gpuReport&&(frame==2||frame==120))logGpuReport("visible",frame);
             if((!captureWindow||fullscreenTest)&&a.type=="player-fullscreen"&&playerChrome){
-                if(playerFullscreen.active)playerFullscreen.exit(hwnd);else playerFullscreen.enter(hwnd);
-            }else if(playerFullscreen.active&&(a.type=="player-exit-fullscreen"||!playerChrome))playerFullscreen.exit(hwnd);
+                if(playerFullscreen.active){playerFullscreen.exit(hwnd);g_fullscreenAutoHide.OnExitFullscreen();}
+                else if(playerFullscreen.enter(hwnd))g_fullscreenAutoHide.OnEnterFullscreen();
+            }else if(playerFullscreen.active&&(a.type=="player-exit-fullscreen"||!playerChrome)){
+                playerFullscreen.exit(hwnd);g_fullscreenAutoHide.OnExitFullscreen();
+            }
             if(app.v.fullscreen!=playerFullscreen.active){
                 app.v.fullscreen=playerFullscreen.active;
                 if(desktop)app.updateDesktop(*desktop);
@@ -3238,15 +3631,21 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
             if(!captureWindow&&!interaction&&!labPickTest&&!lab.isOpen()){
                 const bool active=sawMessage||app.v.playing||app.v.buffering||
                     app.viewDirty||app.fontsChanged||fonts.dirty||fonts.pendingGlyphs||fonts.changed(app.v,compactLyrics)||
-                    releasePixels||app.forceFontRefresh||ViewAnimating()||
+                    releasePixels||app.forceFontRefresh||ViewAnimating()||g_fullscreenAutoHide.IsAnimating()||
                     io.WantTextInput||(trayPanel&&trayPanel->visible())||!a.type.empty();
                 if(!active){
-                    MsgWaitForMultipleObjects(0,nullptr,FALSE,500,QS_ALLINPUT);
+                    DWORD waitMs=500;
+                    const auto idleDeadline=g_fullscreenAutoHide.NextDeadlineIn();
+                    if(idleDeadline.count()>0&&idleDeadline.count()<waitMs)waitMs=DWORD(idleDeadline.count());
+                    MsgWaitForMultipleObjects(0,nullptr,FALSE,waitMs,QS_ALLINPUT);
                 }
             }
             if(a.type=="glass-debug-toggle"&&!app.v.glassDebug){pendingGlass=-1;lab.close();}
             if(interaction){if(a.type=="toggle"&&!app.v.playing)didPause=true;if(a.type=="toggle"&&app.v.playing&&didPause)didResume=true;if(a.type=="next")didNext=true;if(a.type=="play"&&a.text=="liked")didLiked=true;if(a.type=="login")didLogin=true;if(a.type=="cancel-login")didCancel=true;if(a.type=="glass-refraction"&&app.v.glassRefraction!=50)didTune=true;if(a.type=="glass-reset")didReset=true;if(a.type=="search"&&a.text=="Netease")didSearch=true;if(a.type=="sidebar"){if(app.v.sidebarCollapsed)didCollapse=true;else if(didCollapse)didExpand=true;}if(a.type=="desktop-lyrics"&&app.v.desktopLyrics)didDesktop=true;if(a.type=="desktop-lyrics-lock"&&!app.v.desktopLyricLocked)didUnlock=true;if(a.type=="wallpaper"&&app.v.wallpaper==1)didWallpaper=true;if(a.type=="album-colors"&&app.v.followAlbumColors)didFollow=true;}
         }
+        if(fullscreenCursorHidden&&hwnd==GetForegroundWindow())SetCursor(LoadCursorW(nullptr,IDC_ARROW));
+        if(fullscreenCursorFlag)io.ConfigFlags&=~ImGuiConfigFlags_NoMouseCursorChange;
+        g_fullscreenAutoHide.Shutdown();
         diag::log("perf_summary",(std::int64_t)presentCount,(std::int64_t)drawViewCount,(std::int64_t)suspendCount);
         diag::log("perf_summary2",(std::int64_t)resumeCount,(std::int64_t)rc,0);
     }catch(...){rc=8;if(capture.empty())MessageBoxW(nullptr,L"戏音 无法初始化。请检查 API 地址格式及本机音频组件。",L"戏音",MB_OK|MB_ICONERROR);}

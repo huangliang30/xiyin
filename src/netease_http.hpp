@@ -14,6 +14,9 @@ struct HttpResponse {
     std::string body;
     std::string location;
     std::vector<std::string> setCookies;
+    std::string contentType;
+    std::string contentEncoding;
+    bool autoDecompress = false;
 };
 
 struct HttpRequest {
@@ -24,10 +27,15 @@ struct HttpRequest {
     std::string cookie;
 };
 
+// Shared transport-result helpers (used by the upload adapters).
+std::string safeDetail(std::string s);
+bool isTlsError(unsigned long err);
+
 // Blocking; safe to call from worker threads. `stop` is checked before/after each step.
 // Throws std::runtime_error on transport errors/timeouts/cancellation/size overflow.
 HttpResponse httpRequest(const std::atomic_bool& stop, const HttpRequest& req,
-                         size_t maxBody = 8u << 20, int timeoutSeconds = 15);
+                         size_t maxBody = 8u << 20, int timeoutSeconds = 15,
+                         unsigned long* win32Error = nullptr);
 
 // Small cookie jar helpers for the login/redirect flow. Cookie values are never logged.
 class CookieJar {
