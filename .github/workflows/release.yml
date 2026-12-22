@@ -73,7 +73,7 @@ jobs:
       - name: Run Core Tests
         run: |
           ctest --test-dir NeteaseMusic/build --output-on-failure `
-         -R "^(music_tray_window|music_system_fonts|music_cover_disk_cache|music_client_fixture|music_local_music|music_listen_sync|music_ncbl|music_scrobble_v1|music_weblog|music_vip_skip|music_fullscreen_autohide)$"
+            -R "^(music_tray_window|music_system_fonts|music_cover_disk_cache|music_client_fixture|music_local_music|music_listen_sync|music_ncbl|music_scrobble_v1|music_weblog|music_vip_skip|music_fullscreen_autohide)$"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package NSIS Setup Installer
