@@ -1064,24 +1064,24 @@ struct Frame {
                 box(b,face,15);edge(b,alpha(ink,.08f),15);
             }
             observe(heading);observe(value);observe(sub);
-            label(b.x+16,b.y+24,heading,muted,body,b.w-32);
-            label(b.x+16,b.y+55,value,ink,title,b.w-32);
-            label(b.x+16,b.y+81,sub,faint,body,b.w-32);
+            label(b.x+20,b.y+28,heading,muted,body,b.w-40);
+            label(b.x+20,b.y+64,value,ink,title,b.w-40);
+            label(b.x+20,b.y+94,sub,faint,body,b.w-40);
         };
 
         const float topW=std::max(140.f,w-150.f);
-        label(x,y+24,"听歌统计",ink,w<440.f?medium:title,topW);
-        label(x,y+56,"本地统计仅保存在本机；服务端数据来自网易云账号",muted,body,topW);
-        if(cta("listen-refresh",{x+w-132,y+10,132,38},"刷新服务端",false))emit("listen-stats-refresh");
-        y+=86.f;
+        label(x,y+26,"听歌统计",ink,w<440.f?medium:title,topW);
+        label(x,y+62,"本地统计仅保存在本机；服务端数据来自网易云账号",muted,body,topW);
+        if(cta("listen-refresh",{x+w-132,y+14,132,38},"刷新服务端",false))emit("listen-stats-refresh");
+        y+=104.f;
 
         // A. Local overview
-        label(x,y,"听歌概览",ink,medium,w);
-        y+=24.f;
-        const float gap=12.f;
+        label(x,y+14,"听歌概览",ink,medium,w);
+        y+=46.f;
+        const float gap=16.f;
         const int cols=w>=760.f?4:2;
         const float cw=std::max(1.f,(w-gap*(cols-1))/cols);
-        const float ch=96.f;
+        const float ch=112.f;
         const std::string localTitles[4]={"今日播放次数","今日有效播放次数","今日听歌时长","本周听歌时长"};
         const std::string localValues[4]={std::to_string(st.todayPlayedSongs),std::to_string(st.todayValidPlays),fmtDuration(st.todaySeconds),fmtDuration(st.weekSeconds)};
         const std::string localSubs[4]={"首 · 本地","次 · 本地","本地统计","本周一至今"};
@@ -1095,8 +1095,8 @@ struct Frame {
         if(st.lastAcceptedAt>0)syncLine+=" · 最近接受 "+fmtDateTime(st.lastAcceptedAt);
         if(st.lastVerifiedAt>0)syncLine+=" · 最近核对 "+fmtDateTime(st.lastVerifiedAt);
         observe(syncLine);
-        label(x,y+2,syncLine,muted,body,w);
-        y+=28.f;
+        label(x,y+4,syncLine,muted,body,w);
+        y+=48.f;
 
         // B. Server statistics
         label(x,y+18,"网易云服务端",ink,medium,w-170.f);
@@ -1129,7 +1129,7 @@ struct Frame {
             }else y+=44.f;
         }else{
             const int scols=w>=900.f?5:(w>=560.f?3:2);
-            const float sg=10.f,sw=std::max(1.f,(w-sg*(scols-1))/scols),sh=96.f;
+            const float sg=16.f,sw=std::max(1.f,(w-sg*(scols-1))/scols),sh=112.f;
             const std::string sTitles[5]={"本周听歌时长","本月听歌时长","累计听歌时长","最近播放","本周排行歌曲"};
             const std::string sValues[5]={fmtDuration(double(sv.weekMinutes)*60.0),fmtDuration(double(sv.monthMinutes)*60.0),fmtDuration(double(sv.totalDurationSeconds)),std::to_string(sv.recentTotal),std::to_string(sv.weekRanking.size())};
             const std::string sSubs[5]={std::to_string(sv.weekListenDays)+" 天","服务端统计","服务端累计","条","首 · 本周榜单"};
@@ -1148,15 +1148,16 @@ struct Frame {
         }
 
         // C. Recent listening sessions
+        y+=16.f;
         label(x,y,"最近听歌记录",ink,medium,w-110.f);
         label(x+w,y,"共 "+std::to_string(st.recentSessions.size())+" 条",faint,body,100,1);
-        y+=26.f;
+        y+=32.f;
         if(st.recentSessions.empty()){
             mid(x+w*.5f,y+28,"还没有听歌记录",muted,body,w);
             y+=64.f;
         }else{
             const bool wide=w>=720.f;
-            const float rowH=wide?88.f:108.f;
+            const float rowH=wide?96.f:120.f;
             for(int i=0;i<int(st.recentSessions.size());++i){
                 const auto& r=st.recentSessions[i];
                 const bool failed=r.syncState==listensync::SyncState::UploadFailed;
@@ -1206,41 +1207,41 @@ struct Frame {
                 label(x+14,y+(wide?rowH*.5f:22.f),std::to_string(i+1),faint,body,26,.5f,false);
                 if(wide){
                     observe(title);observe(artist+" · "+when);
-                    label(leftX,y+30,title,ink,body,leftW);
-                    label(leftX,y+52,artist+" · "+when,muted,body,leftW);
+                    label(leftX,y+32,title,ink,body,leftW);
+                    label(leftX,y+56,artist+" · "+when,muted,body,leftW);
                     const std::string dur="实际 "+fmtDuration(r.actualListenSeconds)+" / 总时长 "+fmtDuration(r.durationSeconds);
                     observe(dur);
-                    label(midX,y+30,dur,muted,body,midW-46);
+                    label(midX,y+32,dur,muted,body,midW-46);
                     const std::string pct=std::to_string(int(std::llround(std::clamp(r.completionRatio,0.0,1.0)*100.0)))+"%";
                     observe(pct);
-                    label(midX+midW,y+30,pct,ink,body,42,1);
-                    Box bar{midX,y+48,midW,4};
+                    label(midX+midW,y+32,pct,ink,body,42,1);
+                    Box bar{midX,y+54,midW,4};
                     box(bar,alpha(ink,.10f),2);
                     const float fill=std::clamp(float(r.completionRatio),0.f,1.f);
-                    if(fill>0.f)box({midX,y+48,std::max(2.f,midW*fill),4},alpha(accent,.72f),2);
-                    drawBadge(statusX+(rightBlockW-statusW)*.5f,y+19,statusW,stText,stFg,stBg,uploading);
-                    if(abnormal)drawBadge(statusX+(rightBlockW-abnormalW)*.5f,y+46,abnormalW,"记录异常",abnormalFg,alpha(abnormalFg,.10f));
+                    if(fill>0.f)box({midX,y+54,std::max(2.f,midW*fill),4},alpha(accent,.72f),2);
+                    drawBadge(statusX+(rightBlockW-statusW)*.5f,y+20,statusW,stText,stFg,stBg,uploading);
+                    if(abnormal)drawBadge(statusX+(rightBlockW-abnormalW)*.5f,y+50,abnormalW,"记录异常",abnormalFg,alpha(abnormalFg,.10f));
                 }else{
                     observe(title);observe(artist+" · "+when);
-                    label(leftX,y+22,title,ink,body,leftW);
-                    label(leftX,y+44,artist+" · "+when,muted,body,leftW);
+                    label(leftX,y+24,title,ink,body,leftW);
+                    label(leftX,y+50,artist+" · "+when,muted,body,leftW);
                     const std::string dur="实际 "+fmtDuration(r.actualListenSeconds)+" / 总时长 "+fmtDuration(r.durationSeconds);
                     const std::string pct=std::to_string(int(std::llround(std::clamp(r.completionRatio,0.0,1.0)*100.0)))+"%";
                     observe(dur);observe(pct);
-                    label(leftX,y+68,dur,muted,body,w-44-48);
-                    label(x+w-12,y+68,pct,ink,body,42,1);
-                    Box bar{leftX,y+84,std::max(20.f,w-44-12),4};
+                    label(leftX,y+80,dur,muted,body,w-44-48);
+                    label(x+w-12,y+80,pct,ink,body,42,1);
+                    Box bar{leftX,y+98,std::max(20.f,w-44-12),4};
                     box(bar,alpha(ink,.10f),2);
                     const float fill=std::clamp(float(r.completionRatio),0.f,1.f);
-                    if(fill>0.f)box({leftX,y+84,std::max(2.f,bar.w*fill),4},alpha(accent,.72f),2);
-                    drawBadge(statusX+(rightBlockW-statusW)*.5f,y+11,statusW,stText,stFg,stBg,uploading);
-                    if(abnormal)drawBadge(statusX+(rightBlockW-abnormalW)*.5f,y+38,abnormalW,"记录异常",abnormalFg,alpha(abnormalFg,.10f));
+                    if(fill>0.f)box({leftX,y+98,std::max(2.f,bar.w*fill),4},alpha(accent,.72f),2);
+                    drawBadge(statusX+(rightBlockW-statusW)*.5f,y+14,statusW,stText,stFg,stBg,uploading);
+                    if(abnormal)drawBadge(statusX+(rightBlockW-abnormalW)*.5f,y+48,abnormalW,"记录异常",abnormalFg,alpha(abnormalFg,.10f));
                 }
                 if(hasDetail){
                     auto dh=hit("listen-detail",{x+w-44,y,44,rowH});
                     if(dh.clicked)u.listenErrorSession=expanded?"":r.sessionId;
                     if(dh.hover>0)box({x+w-44,y,44,rowH},alpha(ink,dh.hover*.055f),10);
-                    label(x+w-28,y+(wide?44.f:30.f),expanded?"收起":"详情",muted,body,40,.5f);
+                    label(x+w-28,y+(wide?48.f:40.f),expanded?"收起":"详情",muted,body,40,.5f);
                 }
                 if(!expanded&&i+1<int(st.recentSessions.size()))
                     stroke(x,y+rowH-1,x+w,y+rowH-1,alpha(ink,.05f),1);
@@ -1273,14 +1274,15 @@ struct Frame {
                             emit("listen-record-retry",r.sessionId);
                     }
                     y+=4.f+panelH+8.f;
-                }else y+=4.f;
+                }else y+=8.f;
                 ImGui::PopID();
             }
         }
 
         // F. Daily statistics
-        label(x,y,"每日统计（最近 7 天）",ink,medium,w);
-        y+=26.f;
+        y+=14.f;
+        label(x,y+10,"每日统计（最近 7 天）",ink,medium,w);
+        y+=40.f;
         if(st.days.empty()){
             label(x,y,"暂无每日统计",muted,body,w);
             y+=28.f;
@@ -1291,28 +1293,28 @@ struct Frame {
             label(x+dateW+statW*.5f,y,"播放",faint,body,statW,.5f);
             label(x+dateW+statW*1.5f,y,"有效",faint,body,statW,.5f);
             label(x+dateW+statW*2.5f,y,"时长",faint,body,statW,.5f);
-            y+=22.f;
+            y+=30.f;
             for(size_t i=0;i<st.days.size();++i){
                 const auto& d=st.days[i];
                 const bool recent=i==0;
-                Box row{x,y,w,36};
+                Box row{x,y,w,44};
                 if(recent)box(row,alpha(accent,.055f),10);
                 const std::string date=shortDate(d.date);
                 const std::string played=std::to_string(d.played)+" 首";
                 const std::string valid=std::to_string(d.valid)+" 次";
                 const std::string dur=fmtDuration(d.seconds);
                 observe(date);observe(played);observe(valid);observe(dur);
-                label(x+8,y+18,date,recent?ink:muted,body,dateW-8);
-                label(x+dateW+statW*.5f,y+18,played,ink,body,statW-4,.5f,false);
-                label(x+dateW+statW*1.5f,y+18,valid,ink,body,statW-4,.5f,false);
-                label(x+dateW+statW*2.5f,y+18,dur,muted,body,statW-4,.5f,false);
-                y+=36.f;
+                label(x+8,y+22,date,recent?ink:muted,body,dateW-8);
+                label(x+dateW+statW*.5f,y+22,played,ink,body,statW-4,.5f,false);
+                label(x+dateW+statW*1.5f,y+22,valid,ink,body,statW-4,.5f,false);
+                label(x+dateW+statW*2.5f,y+22,dur,muted,body,statW-4,.5f,false);
+                y+=44.f;
             }
-            y+=6.f;
+            y+=14.f;
         }
 
         // Bottom safe gap; content() still appends its global bar-height spacer.
-        y+=18.f;
+        y+=26.f;
         label(x,y,"说明：服务端数据按需读取；接口回执（200）不等于网易云已实际入账，请以服务端数据为准。",faint,body,w);
         y+=24.f;
         ImGui::SetCursorScreenPos(v(x,y));ImGui::Dummy({1,1});
@@ -1610,7 +1612,9 @@ struct Frame {
         icon(Icon::Palette,tx,cy,21,u.panel==Panel::Appearance?accent:ink);
     }
     void toolbar() {
-        const float x=side+margin, cy=titleY();
+        // The search capsule sits just below the top edge; keep a little more air
+        // than the bare title strip allows.
+        const float x=side+margin, cy=titleY()+6.f;
         const float tx=s.customChrome?W-166.f:W-margin-9.f;
         const float fullSearch=std::min(std::clamp(W*.27f,214.f,356.f),std::max(90.f,tx-105.f-x));
         const float sx=x;
