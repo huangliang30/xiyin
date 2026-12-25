@@ -8,8 +8,9 @@
 
 namespace music {
 
-// Owned by NeteaseMusic's UI thread. No WM_HOTKEY, global hooks, or media
-// session registration: we only act on messages delivered to our HWND.
+// Owned by NeteaseMusic's UI thread. Taskbar thumb buttons always work; the
+// WM_APPCOMMAND media-key path is enabled only while SMTC is unavailable.
+// Global media keys (RegisterHotKey/WM_HOTKEY) live in main.cpp.
 class TaskbarMedia {
 public:
     enum class Action { None, Previous, Toggle, Next };
@@ -66,6 +67,7 @@ public:
 
     bool message(HWND receiver,UINT message,WPARAM w,LPARAM l) {
         if(!owner_||receiver!=owner_)return false;
+        if(message==WM_APPCOMMAND&&!appCommandEnabled_)return false;
         if(createdMessage_&&message==createdMessage_){
             // The first event means the taskbar button exists. If Explorer
             // recreated it, its previous button indices and COM proxy are gone.
@@ -101,6 +103,9 @@ public:
     void update(bool playing,bool canPrevious,bool canToggle,bool canNext) {
         desired_={playing,canPrevious,canToggle,canNext};refresh();
     }
+    // When SMTC owns the media session, leave WM_APPCOMMAND to DefWindowProc so
+    // the shell can route media keys through the system media session instead.
+    void appCommandEnabled(bool on) { appCommandEnabled_=on; }
 
 private:
     struct State {
@@ -109,7 +114,7 @@ private:
     } desired_,sent_;
     HWND owner_=nullptr;
     UINT createdMessage_=0;
-    bool created_=false,installed_=false;
+    bool created_=false,installed_=false,appCommandEnabled_=true;
     ULONGLONG retryAt_=0;
     Microsoft::WRL::ComPtr<ITaskbarList3> shell_;
     std::array<HICON,4> icons_{}; // previous, play, pause, next

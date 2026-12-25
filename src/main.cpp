@@ -60,6 +60,7 @@
 #include "fullscreen_autohide.hpp"
 #include "audio.hpp"
 #include "local_music.hpp"
+#include "smtc.hpp"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND,UINT,WPARAM,LPARAM);
 using Microsoft::WRL::ComPtr;
@@ -650,6 +651,17 @@ struct App {
     bool localScanning=false,localPlayback=false;
     std::vector<int> history;
     std::shared_ptr<IMusicProvider> provider;
+    // Windows SMTC (system media controls). UI-thread only; see smtc.hpp.
+    struct SmtcArtworkResult { std::uint64_t serial=0; std::shared_ptr<const SmtcThumbnail> thumb; };
+    std::unique_ptr<SmtcManager> smtc;
+    Worker smtcArtWorker;
+    std::future<SmtcArtworkResult> fSmtcArt;
+    std::uint64_t smtcSerial=0;
+    std::string smtcMetaKey;
+    std::int64_t smtcLastTimelineMs=-1;
+    bool smtcTimelineDirty=true, smtcInitFailed=false;
+    SmtcPlayback smtcLastPlayback=SmtcPlayback::Stopped;
+    std::function<void(bool)> systemMediaModeChanged;
     // Created on first actual playback/settings use: constructing it starts Media Foundation
     // worker threads (measured ~6 threads), which idle/demo sessions do not need.
     std::unique_ptr<AudioPlayer> audio;
@@ -805,7 +817,7 @@ struct App {
                 if (!hd.empty() && hd != original) if (auto b = file(hd, side); b.w) return b;
                 return file(original, side); // Other sources retain their natural resolution.
             };
-            pref.read();v.material=0;appearance.material=0;v.accentRgb=v.manualAccentRgb=appearance.color;v.followAlbumColors=appearance.followAlbumColors!=0;v.wallpaper=int(appearance.wallpaper);v.wallpaperCustomAvailable=!appearance.wallpaperPath.empty();if(!appearance.wallpaperPath.empty())chooseWallpaperImage(appearance.wallpaperPath,v.wallpaper==4);v.glassTransparency=int(appearance.transparency);v.glassRefraction=int(appearance.refraction);v.glassGloss=int(appearance.gloss);v.sidebarCollapsed=appearance.collapsed!=0;v.desktopLyrics=appearance.desktopLyrics!=0;v.desktopLyricLocked=appearance.desktopLyricLocked!=0;v.dark=true;v.glassDebug=false;v.closeToTray=appearance.closeToTray!=0;v.volume=pref.volume;v.shuffle=pref.shuffle;v.repeat=pref.repeat;
+            pref.read();v.material=0;appearance.material=0;v.accentRgb=v.manualAccentRgb=appearance.color;v.followAlbumColors=appearance.followAlbumColors!=0;v.wallpaper=int(appearance.wallpaper);v.wallpaperCustomAvailable=!appearance.wallpaperPath.empty();if(!appearance.wallpaperPath.empty())chooseWallpaperImage(appearance.wallpaperPath,v.wallpaper==4);v.glassTransparency=int(appearance.transparency);v.glassRefraction=int(appearance.refraction);v.glassGloss=int(appearance.gloss);v.sidebarCollapsed=appearance.collapsed!=0;v.desktopLyrics=appearance.desktopLyrics!=0;v.desktopLyricLocked=appearance.desktopLyricLocked!=0;v.dark=true;v.glassDebug=false;v.closeToTray=appearance.closeToTray!=0;v.systemMediaControl=appearance.systemMediaControl!=0;v.volume=pref.volume;v.shuffle=pref.shuffle;v.repeat=pref.repeat;
             v.fullscreenAutoHide=appearance.fullscreenAutoHide!=0;
             v.fullscreenIdleIndex=int(appearance.fullscreenIdleIndex);
             v.fullscreenHideScope=int(appearance.fullscreenHideScope);
@@ -1305,6 +1317,7 @@ struct App {
     }
     void save(){if(demo)return;pref.dark=true;pref.volume=v.volume;pref.shuffle=v.shuffle;pref.repeat=v.repeat;pref.index=v.queueIndex;pref.position=v.position;const auto first=queue.size()>500&&pref.index>=500?std::min(size_t(pref.index)-250,queue.size()-500):size_t(0);pref.index-=int(first);pref.savedTracks.assign(queue.begin()+first,queue.begin()+std::min(queue.size(),first+500));pref.save();}
     ~App(){
+        shutdownSystemMedia();
         if(!demo){
             settleListen("ui");
             listenSync.save();
@@ -1316,6 +1329,163 @@ struct App {
         saveAppearance();
         if(!demo){provider->cancelLogin();cancelProviderJobs(*provider);}
         save();
+    }
+    // ---- Windows SMTC (system media controls), UI thread only ----
+    bool systemMediaActive() const{return smtc&&smtc->available();}
+    bool initSystemMedia(){
+        if(demo||!mainWindow||!v.systemMediaControl||smtcInitFailed)return false;
+        if(systemMediaActive())return true;
+        auto manager=std::make_unique<SmtcManager>();
+        if(!manager->initialize(mainWindow)){smtcInitFailed=true;return false;}
+        smtc=std::move(manager);
+        smtcMetaKey.clear();smtcLastTimelineMs=-1;smtcTimelineDirty=true;smtcLastPlayback=SmtcPlayback::Stopped;
+        syncSmtc();
+        return true;
+    }
+    void shutdownSystemMedia(){
+        if(!smtc)return;
+        smtc->shutdown();smtc.reset();
+        smtcMetaKey.clear();smtcLastTimelineMs=-1;smtcTimelineDirty=true;smtcLastPlayback=SmtcPlayback::Stopped;
+    }
+    struct MediaCapabilities{bool active=false,canPrev=false,canToggle=false,canNext=false;};
+    MediaCapabilities mediaCapabilities() const{
+        MediaCapabilities c;
+        c.active=v.queueIndex>=0&&v.queueIndex<int(queue.size());
+        const bool wrap=v.repeat==1||v.shuffle;
+        const bool another=c.active&&((v.queueIndex+1)<int(queue.size())||(wrap&&queue.size()>1)||radioQueue);
+        c.canPrev=c.active;c.canToggle=c.active;c.canNext=another;
+        return c;
+    }
+    void requestPlayState(bool play){
+        if(demo){v.playing=play;return;}
+        if(restorePending&&v.queueIndex>=0){if(play)start(v.queueIndex,true,true);return;}
+        if(v.buffering){
+            if(playRequested==play)return;
+            playRequested=play;
+            if(audioGen){if(play)aud().play();else if(audio)audio->pause();}
+            return;
+        }
+        if(play){
+            if(v.playing)return;
+            if(audioGen)aud().play();else if(v.queueIndex>=0)start(v.queueIndex);
+        }else{
+            if(!v.playing)return;
+            listenSync.checkpoint(std::time(nullptr),true);
+            if(audio)audio->pause();
+        }
+    }
+    void requestStop(){
+        if(demo){v.playing=false;v.position=0;return;}
+        if(!audioGen&&!v.playing&&!v.buffering&&v.position==0.0)return;
+        settleListen("ui");
+        if(audio)audio->stop();
+        audioGen=0;playRequested=false;restorePending=false;
+        v.playing=false;v.buffering=false;v.position=0;v.seekingEnabled=false;
+        smtcTimelineDirty=true;viewDirty=true;
+    }
+    void handleSmtcCommand(const SmtcCommand& c){
+        if(demo)return;
+        switch(c.kind){
+        case SmtcCommandKind::Play: requestPlayState(true);break;
+        case SmtcCommandKind::Pause: requestPlayState(false);break;
+        case SmtcCommandKind::Stop: requestStop();break;
+        case SmtcCommandKind::Previous: act({"prev"});break;
+        case SmtcCommandKind::Next: act({"next"});break;
+        case SmtcCommandKind::Seek:
+            if(!smtcSeekAllowed(c.serial,smtcSerial,v.seekingEnabled&&v.duration>0.0))break;
+            act({"seek","",-1,std::clamp(c.positionSeconds,0.0,v.duration)});
+            break;
+        }
+    }
+    bool drainSmtcCommands(){
+        if(!smtc)return false;
+        bool any=false;SmtcCommand c;
+        while(smtc->takeCommand(c)){any=true;handleSmtcCommand(c);}
+        return any;
+    }
+    void prepareSmtcArtwork(const Track& t,std::uint64_t serial){
+        if(!systemMediaActive())return;
+        const std::string cover=t.cover;
+        if(cover.empty()){smtc->setThumbnail(nullptr,serial);return;}
+        if(cover.starts_with("local:")){
+            const std::string path=cover.substr(6);
+            fSmtcArt=smtcArtWorker.post([path,serial]{
+                SmtcArtworkResult r;r.serial=serial;
+                if(path.empty())return r;
+                const auto img=localmusic::thumbnail(wide(path),256);
+                if(img.w&&img.h&&!img.rgba.empty()){
+                    std::vector<std::uint8_t> png;
+                    if(encodePngRgba(img.rgba.data(),img.w,img.h,png))r.thumb=makeSmtcThumbnailFromPng(std::move(png));
+                }
+                return r;
+            },true);
+            return;
+        }
+        auto disk=coverDisk;
+        if(!disk)return;
+        auto http=coverHttp;
+        auto stop=coverStop;
+        const std::string url=smtcPlaybackCoverUrl(cover);
+        if(url.empty())return;
+        fSmtcArt=smtcArtWorker.post([url,serial,disk,http,stop]{
+            SmtcArtworkResult r;r.serial=serial;
+            const HINTERNET session=http?http->h:nullptr;
+            const auto bytes=disk->get(url,[session,stop,url]{return session?coverRaw(session,*stop,url):std::vector<std::uint8_t>{};});
+            if(bytes.empty()||stop->load(std::memory_order_relaxed))return r;
+            std::vector<std::uint8_t> rgba,png;unsigned w=0,h=0;
+            if(!decodeImageRgba(bytes,256,rgba,w,h))return r;
+            if(!encodePngRgba(rgba.data(),w,h,png))return r;
+            r.thumb=makeSmtcThumbnailFromPng(std::move(png));
+            return r;
+        },true);
+    }
+    void syncSmtc(){
+        if(demo||!systemMediaActive())return;
+        const bool hasTrack=v.queueIndex>=0&&v.queueIndex<int(queue.size());
+        if(!hasTrack){
+            if(smtcMetaKey!="\x01none"){
+                smtcMetaKey="\x01none";++smtcSerial;
+                smtc->clearMetadata(smtcSerial);
+                smtc->setPlayback(SmtcPlayback::Stopped);
+                smtc->setCapabilities({});
+                smtc->setTimeline(0,0,false);
+                smtcLastTimelineMs=-1;smtcTimelineDirty=true;smtcLastPlayback=SmtcPlayback::Stopped;
+            }
+            return;
+        }
+        const auto& t=queue[size_t(v.queueIndex)];
+        const std::string metaKey=t.id+"\x1f"+t.title+"\x1f"+t.artist+"\x1f"+t.album+"\x1f"+t.cover;
+        if(metaKey!=smtcMetaKey){
+            smtcMetaKey=metaKey;++smtcSerial;
+            SmtcMetadata m;m.serial=smtcSerial;
+            m.title=smtcNormalizeTitle(wide(t.title));
+            m.artist=smtcNormalizeArtist(wide(t.artist));
+            m.album=smtcNormalizeAlbum(wide(t.album));
+            smtc->setMetadata(m);
+            smtcLastTimelineMs=-1;smtcTimelineDirty=true;
+            prepareSmtcArtwork(t,smtcSerial);
+        }
+        const bool stopped=!v.error.empty()||(!restorePending&&audioGen==0&&!v.buffering&&!v.playing);
+        const auto state=mapSmtcPlayback(true,v.playing,v.buffering,stopped,!v.error.empty());
+        if(state!=smtcLastPlayback){smtcLastPlayback=state;smtcTimelineDirty=true;}
+        smtc->setPlayback(state);
+        const auto caps=mediaCapabilities();
+        SmtcCapabilities sc;
+        sc.canPlay=caps.canToggle;sc.canPause=caps.canToggle;sc.canStop=caps.active;
+        sc.canPrevious=caps.canPrev;sc.canNext=caps.canNext;
+        sc.canSeek=v.seekingEnabled&&v.duration>0.0;
+        smtc->setCapabilities(sc);
+        const auto nowMs=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+        if(smtcTimelineDue(nowMs,smtcLastTimelineMs,smtcTimelineDirty)){
+            smtcLastTimelineMs=nowMs;smtcTimelineDirty=false;
+            smtc->setTimeline(v.position,v.duration,v.seekingEnabled&&v.duration>0.0);
+        }
+        if(fSmtcArt.valid()&&fSmtcArt.wait_for(std::chrono::milliseconds(0))==std::future_status::ready){
+            try{
+                auto art=fSmtcArt.get();
+                if(art.serial==smtcSerial)smtc->setThumbnail(std::move(art.thumb),art.serial);
+            }catch(...){}
+        }
     }
     void useAccount(Account a) {
         diag::log("account_resolved",!a.id.empty());
@@ -1643,6 +1813,7 @@ struct App {
         if(!hidden&&Clock::now()>=nextListenStats){nextListenStats=Clock::now()+std::chrono::seconds(2);v.listenStats=listenSync.stats(std::time(nullptr),10);}
         sync();if(!hidden&&commentsOpen&&commentMid!=v.current.id)fetchComments();if(!hidden)colors();
         maybeRequestLyrics();
+        syncSmtc();
     }
     void start(int idx,bool autoplay=true,bool restore=false,bool fromVipSkip=false) {
         if(idx<0||idx>=int(queue.size()))return;
@@ -1983,6 +2154,11 @@ struct App {
             if(!demo){audioBalancePending=a.index;if(audio)audio->setVolumeBalance(a.index);}markAppearance();}
         else if(k=="settings-wave"){v.waveProgress=!v.waveProgress;appearance.waveProgress=v.waveProgress;markAppearance();}
         else if(k=="settings-close-to-tray"){v.closeToTray=!v.closeToTray;appearance.closeToTray=DWORD(v.closeToTray);markAppearance();}
+        else if(k=="settings-system-media"){
+            v.systemMediaControl=!v.systemMediaControl;appearance.systemMediaControl=v.systemMediaControl;markAppearance();
+            if(v.systemMediaControl)smtcInitFailed=false;
+            if(systemMediaModeChanged)systemMediaModeChanged(v.systemMediaControl);
+        }
         else if(k=="settings-fullscreen-autohide"){v.fullscreenAutoHide=!v.fullscreenAutoHide;appearance.fullscreenAutoHide=DWORD(v.fullscreenAutoHide);markAppearance();}
         else if(k=="settings-fullscreen-idle"&&a.index>=0&&a.index<6){v.fullscreenIdleIndex=a.index;appearance.fullscreenIdleIndex=DWORD(a.index);markAppearance();}
         else if(k=="settings-fullscreen-scope"&&a.index>=0&&a.index<3){v.fullscreenHideScope=a.index;appearance.fullscreenHideScope=DWORD(a.index);markAppearance();}
@@ -2101,9 +2277,10 @@ struct App {
             if(v.buffering){playRequested=!playRequested;if(audioGen){if(playRequested)aud().play();else if(audio)audio->pause();}return;}
             if(v.playing){if(!demo)listenSync.checkpoint(std::time(nullptr),true);if(audio)audio->pause();}else if(audioGen)aud().play();else if(v.queueIndex>=0)start(v.queueIndex);
         }
+        else if(k=="stop")requestStop();
         else if(k=="next"||k=="prev")step(k=="next"?1:-1);
         else if(k=="seek"){
-            if(v.seekingEnabled||demo){v.position=std::max(0.,a.value);if(!demo)listenSync.noteSeek(v.position);if(restorePending)resumePosition=v.position;else if(!demo&&audio)audio->seek(v.position);}
+            if(v.seekingEnabled||demo){v.position=std::max(0.,a.value);if(!demo)listenSync.noteSeek(v.position);if(restorePending)resumePosition=v.position;else if(!demo&&audio)audio->seek(v.position);smtcTimelineDirty=true;}
         }
         else if(k=="volume"){v.volume=std::clamp(a.value,0.,1.);audioVolumePending=float(v.volume);if(!demo&&audio)audio->setVolume(float(v.volume));}
         else if(k=="shuffle"){v.shuffle=!v.shuffle;history.clear();}
@@ -3138,7 +3315,6 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     HWND hwnd=CreateWindowExW(0,c.lpszClassName,L"戏音",style,CW_USEDEFAULT,CW_USEDEFAULT,ol.right-ol.left,ol.bottom-ol.top,nullptr,nullptr,instance,nullptr);
     if(!hwnd)return 2; diag::log("boot_window",bootMs(),0,0);
     g_workerWakeHwnd.store(hwnd);
-    if(!sample)registerMediaHotkeys(hwnd);
     if(!captureWindow&&!startHidden)ShowWindow(hwnd,show); // A5: show the window immediately; first frame paints once GPU/fonts are ready
     if(captureWindow){RECT frame{},client{};GetWindowRect(hwnd,&frame);GetClientRect(hwnd,&client);SetWindowPos(hwnd,nullptr,0,0,MulDiv(w,forced?forced:100,100)+(frame.right-frame.left-client.right),MulDiv(h,forced?forced:100,100)+(frame.bottom-frame.top-client.bottom),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);}
     RECT fullscreenTestOriginal{};if(fullscreenTest)GetWindowRect(hwnd,&fullscreenTestOriginal);
@@ -3149,6 +3325,25 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
     int rc=0;
     try{
         App app(base,sample);app.mainWindow=hwnd;diag::log("boot_app",bootMs(),0,0);
+        if(!sample){
+            app.systemMediaModeChanged=[&](bool on){
+                unregisterMediaHotkeys(hwnd);
+                app.shutdownSystemMedia();
+                if(on&&app.initSystemMedia()){
+                    taskbarMedia.appCommandEnabled(false);
+                }else{
+                    taskbarMedia.appCommandEnabled(true);
+                    registerMediaHotkeys(hwnd);
+                }
+            };
+            unregisterMediaHotkeys(hwnd);
+            if(app.v.systemMediaControl&&app.initSystemMedia()){
+                taskbarMedia.appCommandEnabled(false);
+            }else{
+                taskbarMedia.appCommandEnabled(true);
+                registerMediaHotkeys(hwnd);
+            }
+        }
         bool fullscreenUiOverlay=false;
         std::unique_ptr<TrayPanel> trayPanel;
         if(!sample){
@@ -3289,10 +3484,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
         if(openLogin&&!sample){app.update();if(!app.v.signedIn)app.act({"login"});}
         auto updateTaskbar=[&]{
             if(sample)return;
-            const bool active=app.v.queueIndex>=0&&app.v.queueIndex<int(app.queue.size());
-            const bool wrap=app.v.repeat==1||app.v.shuffle;
-            const bool another=active&&((app.v.queueIndex+1)<int(app.queue.size())||(wrap&&app.queue.size()>1)||app.radioQueue);
-            taskbarMedia.update(app.v.playing,active,active,another);
+            const auto caps=app.mediaCapabilities();
+            taskbarMedia.update(app.v.playing,caps.canPrev,caps.canToggle,caps.canNext);
         };
         uint64_t beforeOpenQueue=0,afterOpenQueue=0;
         auto logGpuReport=[&](const char* tag,std::int64_t frameNo){
@@ -3318,6 +3511,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
                 TranslateMessage(&msg);DispatchMessageW(&msg);
             }
             if(done)break;
+            if(app.drainSmtcCommands())sawMessage=true;
             for(auto a=taskbarMedia.take();a!=TaskbarMedia::Action::None;a=taskbarMedia.take()){
                 app.act({a==TaskbarMedia::Action::Toggle?"toggle":a==TaskbarMedia::Action::Previous?"prev":"next"});
             }
@@ -3511,7 +3705,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
                     if(frame==10||frame==11){io.AddMousePosEvent(93,760);io.AddMouseButtonEvent(1,frame==10);}
                     press(27,108,577);
                 }
-                else if(libraryUiTest==13){press(10,990,506);press(20,975,612);press(24,1055,569);press(29,1030,618);}
+                else if(libraryUiTest==13){press(10,990,506);press(20,975,612);press(24,1055,569);press(29,1030,680);}
                 else if(libraryUiTest==12){
                     press(10,990,258);
                     if(frame==18)io.AddInputCharactersUTF8("segoe");
@@ -3600,7 +3794,18 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show) {
                     else if(libraryUiTest==10)rc=app.v.ownPlaylists.size()==3&&app.v.ownPlaylists.back().title=="离线新建歌单"?0:113;
                     else if(libraryUiTest==11)rc=app.v.queue.size()==7&&app.v.queue.back().id==app.v.current.id&&app.v.queueIndex==0?0:114;
                     else if(libraryUiTest==12)rc=app.v.interfaceFontFamily=="Segoe UI"&&app.v.interfaceFontPercent>120&&app.v.lyricFontPercent>110?0:115;
-                    else if(libraryUiTest==13)rc=app.v.backdropMode==2&&app.appearance.dynamicBackdrop==2&&app.v.backdropPrimary!=0&&!app.v.followAlbumColors&&app.v.closeToTray&&app.appearance.closeToTray&&playerChrome&&gpu.wallpaperSrv&&gpu.ambientDrawn?0:117;
+                    else if(libraryUiTest==13){
+                        if(app.v.backdropMode!=2)rc=201;
+                        else if(app.appearance.dynamicBackdrop!=2)rc=202;
+                        else if(app.v.backdropPrimary==0)rc=203;
+                        else if(app.v.followAlbumColors)rc=204;
+                        else if(!app.v.closeToTray)rc=205;
+                        else if(!app.appearance.closeToTray)rc=206;
+                        else if(!playerChrome)rc=207;
+                        else if(!gpu.wallpaperSrv)rc=208;
+                        else if(!gpu.ambientDrawn)rc=209;
+                        else rc=0;
+                    }
                     else rc=thumb.client&&thumb.max>200.f&&thumb.value>thumb.max*.30f?0:100;
                     break;
                 }

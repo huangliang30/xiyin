@@ -300,6 +300,7 @@
         static constexpr const char* backdrops[]{"关闭","原版波纹","梦幻玻璃","流光极光"};
         option("settings-backdrop","播放页背景","仅在展开的播放页显示",backdrops,4,s.backdropMode);
         toggle("settings-close-to-tray","关闭时收到系统托盘","音乐继续播放；右键托盘图标可退出",s.closeToTray);
+        toggle("settings-system-media","系统媒体控制","在 Windows 媒体面板、锁屏和键盘媒体键中控制播放",s.systemMediaControl);
         if(current()){
             if(cta("preview-backdrop",{x+w-133.f,y+3.f,119.f,32.f},"到播放页预览",false))u.player=true;
             y+=40.f;

@@ -19,7 +19,7 @@ if(MSVC)
   target_compile_options(third_party_zstd PRIVATE /w)
   target_compile_options(third_party_monocypher PRIVATE /w)
 endif()
-add_executable(NeteaseMusic WIN32 src/main.cpp src/view.cpp src/netease_provider.cpp src/netease_http.cpp src/netease_json.cpp src/netease_qr.cpp src/netease_weapi.cpp src/audio.cpp src/desktop_lyrics.cpp src/tray_panel.cpp src/system_fonts.cpp src/local_music.cpp src/listen_sync.cpp src/ncbl.cpp src/scrobble_v1.cpp src/weblog.cpp src/fullscreen_autohide.cpp
+add_executable(NeteaseMusic WIN32 src/main.cpp src/view.cpp src/netease_provider.cpp src/netease_http.cpp src/netease_json.cpp src/netease_qr.cpp src/netease_weapi.cpp src/audio.cpp src/smtc.cpp src/desktop_lyrics.cpp src/tray_panel.cpp src/system_fonts.cpp src/local_music.cpp src/listen_sync.cpp src/ncbl.cpp src/scrobble_v1.cpp src/weblog.cpp src/fullscreen_autohide.cpp
   "${backend}/imgui_impl_dx11.cpp" "${backend}/imgui_impl_win32.cpp")
 # Same PNG-backed icon group in Explorer, window chrome and ImGui. Invoke RC
 # directly on MSVC/Ninja to avoid localized cmcldeps include parsing.
@@ -176,3 +176,11 @@ target_compile_features(music_fullscreen_autohide_test PRIVATE cxx_std_20)
 target_compile_definitions(music_fullscreen_autohide_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(music_fullscreen_autohide_test PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8;/W4;/EHsc>")
 add_test(NAME music_fullscreen_autohide COMMAND music_fullscreen_autohide_test)
+
+add_executable(music_smtc_logic_test tests/smtc_logic_test.cpp src/smtc.cpp)
+target_include_directories(music_smtc_logic_test PRIVATE src)
+target_compile_features(music_smtc_logic_test PRIVATE cxx_std_20)
+target_compile_definitions(music_smtc_logic_test PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(music_smtc_logic_test PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8;/W4;/EHsc>")
+target_link_libraries(music_smtc_logic_test PRIVATE windowscodecs ole32 user32 windowsapp runtimeobject)
+add_test(NAME music_smtc_logic COMMAND music_smtc_logic_test)

@@ -114,6 +114,7 @@ struct ViewState {
     bool followAlbumColors = false;
     int glassTransparency = 100, glassRefraction = 50, glassGloss = 55; // [0, 100]
     bool sidebarCollapsed = false, desktopLyrics = false, desktopLyricLocked = true, closeToTray = false;
+    bool systemMediaControl = true;
     int wallpaper = 0; // Theme, night lake, afterglow, aurora, local image.
     bool wallpaperVisible = false, wallpaperCustomAvailable = false;
     std::function<bool(ImDrawList*,const AmbientFrame&)> drawAmbient;

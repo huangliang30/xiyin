@@ -13,7 +13,7 @@ struct Appearance {
     DWORD cacheLimit=2, interfaceFont=0, lyricFont=0, lyricSize=1, musicQuality=1;
     DWORD waveProgress=1, dynamicBackdrop=1, playbackFade=1, volumeBalance=2, interludeComments=0;
     DWORD fullscreenAutoHide=1, fullscreenIdleIndex=2, fullscreenHideScope=2, fullscreenHideAnimation=0;
-    DWORD listenChannel=0;
+    DWORD listenChannel=0, systemMediaControl=1;
     DWORD interfaceFontPercent=100,lyricFontPercent=100,closeToTray=0;
     std::wstring wallpaperPath,coverCacheBase,interfaceFontFamily,lyricFontFamily;
     void read(){
@@ -56,6 +56,7 @@ struct Appearance {
         bounded(L"FullscreenHideScope",fullscreenHideScope);fullscreenHideScope=std::min(fullscreenHideScope,2ul);
         bounded(L"FullscreenHideAnimation",fullscreenHideAnimation);fullscreenHideAnimation=std::min(fullscreenHideAnimation,1ul);
         bounded(L"ListenChannel",listenChannel);listenChannel=std::min(listenChannel,1ul);
+        bounded(L"SystemMediaControl",systemMediaControl);systemMediaControl=std::min(systemMediaControl,1ul);
         DWORD cb=0;if(RegGetValueW(HKEY_CURRENT_USER,key,L"WallpaperPath",RRF_RT_REG_SZ,nullptr,nullptr,&cb)==ERROR_SUCCESS&&cb>=sizeof(wchar_t)&&cb<=65536){std::wstring path(cb/sizeof(wchar_t),L'\0');if(RegGetValueW(HKEY_CURRENT_USER,key,L"WallpaperPath",RRF_RT_REG_SZ,nullptr,path.data(),&cb)==ERROR_SUCCESS){path.resize(wcsnlen_s(path.c_str(),path.size()));wallpaperPath=std::move(path);}}
         cb=0;if(RegGetValueW(HKEY_CURRENT_USER,key,L"CoverCacheBase",RRF_RT_REG_SZ,nullptr,nullptr,&cb)==ERROR_SUCCESS&&cb>=sizeof(wchar_t)&&cb<=65536){
             std::wstring path(cb/sizeof(wchar_t),L'\0');
@@ -81,6 +82,7 @@ struct Appearance {
             set(L"FullscreenAutoHide",fullscreenAutoHide);set(L"FullscreenIdleIndex",fullscreenIdleIndex);
             set(L"FullscreenHideScope",fullscreenHideScope);set(L"FullscreenHideAnimation",fullscreenHideAnimation);
             set(L"ListenChannel",listenChannel);
+            set(L"SystemMediaControl",systemMediaControl);
             set(L"InterfaceFontPercent",interfaceFontPercent);set(L"LyricFontPercent",lyricFontPercent);
             const auto putFamily=[&](const wchar_t* name,const std::wstring& value){
                 RegSetValueExW(h,name,0,REG_SZ,reinterpret_cast<const BYTE*>(value.c_str()),DWORD((value.size()+1)*sizeof(wchar_t)));
