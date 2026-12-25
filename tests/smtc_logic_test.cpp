@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <thread>
 #include <vector>
 
 using namespace music;
@@ -17,7 +18,7 @@ static void check(bool ok, const char* what) {
 }
 
 int main() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     check(mapSmtcPlayback(false, false, false, false, false) == SmtcPlayback::Stopped, "no track -> stopped");
     check(mapSmtcPlayback(true, true, false, false, false) == SmtcPlayback::Playing, "playing");
@@ -77,10 +78,22 @@ int main() {
     check(decodeImageRgba(bigPng, 16, scaled, sw, sh), "decode scaled");
     check(sw == 16 && sh == 8, "scaled size");
 
-    auto thumb = makeSmtcThumbnailFromPng(png);
-    check(thumb != nullptr, "winrt thumbnail from png");
+    // Create and release the WinRT stream reference on its own MTA thread, before
+    // CoUninitialize: releasing it after COM teardown crashes on some CI runners.
+    bool thumbOk = false;
+    std::thread winrtThread([&] {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+            auto thumb = makeSmtcThumbnailFromPng(png);
+            thumbOk = (thumb != nullptr);
+            thumb.reset();
+        }
+        if (SUCCEEDED(hr)) CoUninitialize();
+    });
+    winrtThread.join();
+    check(thumbOk, "winrt thumbnail from png");
 
-    CoUninitialize();
+    if (SUCCEEDED(com)) CoUninitialize();
     if (failures) {
         std::printf("%d failure(s)\n", failures);
         return 1;
